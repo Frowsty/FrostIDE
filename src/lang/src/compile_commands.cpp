@@ -401,6 +401,22 @@ Result<std::optional<CompileCommandsLocation>> findCompileCommands(io::IFileSyst
             }
         }
     }
+    // build/<preset>/ (CMake Presets and multi-configuration build layouts).
+    if (auto buildDir = io::joinPath(*base, "build")) {
+        if (auto entries = fs.listDirectory(*buildDir)) {
+            sortByName(*entries);
+            for (const io::DirEntry& entry : *entries) {
+                if (entry.type == io::FileType::Directory) {
+                    if (auto dir = io::joinPath(*buildDir, entry.name)) {
+                        candidates.push_back(std::move(*dir));
+                    }
+                }
+            }
+        }
+    }
+    if (auto altBuild = io::joinPath(*base, "_build")) {
+        candidates.push_back(std::move(*altBuild));
+    }
     for (const std::string& directory : candidates) {
         auto file = io::joinPath(directory, kDatabaseName);
         if (!file) {

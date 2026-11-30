@@ -200,11 +200,25 @@ void Workbench::inspectNativeCppAsync(std::string_view scopePath, bool automatic
     request.scope.paths = {*scope};
     request.profile = std::move(*profile);
     if (automatic) {
-        const auto extension = QFileInfo(qs(*scope)).suffix().toLower();
-        if (extension == "h" || extension == "hpp" || extension == "hh" || extension == "hxx" || extension == "inl") {
-            // Headers have no independent command; analyze the actual project TU configurations.
-            request.scope.kind = lang::InspectionScopeKind::Project;
-            request.scope.paths = {m_projectRoot};
+        const auto isHeader = [](const QString& ext) {
+            return ext == "h" || ext == "hpp" || ext == "hh" || ext == "hxx" || ext == "h++" || ext == "inl" ||
+                   ext == "ipp" || ext == "tpp";
+        };
+        if (isHeader(QFileInfo(qs(*scope)).suffix().toLower())) {
+            // Headers have no independent compile command; avoid triggering a full-project sweep
+            // on every keystroke by limiting automatic re-analysis to currently open TUs.
+            std::vector<std::string> openUnits;
+            for (const auto& document : m_documents->documents()) {
+                const std::string& docPath = document->path();
+                if (docPath.empty() || !isCFamilySource(docPath) || !isPathWithin(m_projectRoot, docPath))
+                    continue;
+                if (!isHeader(QFileInfo(qs(docPath)).suffix().toLower()))
+                    openUnits.push_back(docPath);
+            }
+            if (openUnits.empty())
+                return;
+            request.scope.kind = lang::InspectionScopeKind::File;
+            request.scope.paths = std::move(openUnits);
         }
     }
     Images images;

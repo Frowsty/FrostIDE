@@ -118,6 +118,9 @@ if(MSVC)
         /WX
         -Wno-unused-parameter
     )
+    # Match (and exceed) upstream LLVM clangd's 10 MB Windows stack reserve so deep template/STL AST
+    # parsing does not overflow Windows' 1 MB default stack.
+    target_link_options(frost-clang PRIVATE /STACK:16777216)
 else()
     target_compile_options(frost-clang PRIVATE
         -fno-exceptions
@@ -177,5 +180,8 @@ endforeach()
 target_include_directories(frost-analyzer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(frost-analyzer SYSTEM PRIVATE "${FROST_LLVM_SDK_ROOT}/include")
 set_target_properties(frost-analyzer PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+if(MSVC)
+    target_link_options(frost-analyzer PRIVATE /STACK:16777216)
+endif()
 target_link_libraries(frost-analyzer PRIVATE clangTooling clangToolingCore clangFrontend clangSerialization
     clangDriver clangParse clangSema clangEdit clangAnalysis clangAST clangLex clangBasic LLVMSupport)

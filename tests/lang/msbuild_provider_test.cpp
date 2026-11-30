@@ -66,7 +66,7 @@ constexpr std::string_view kEvaluation = R"({
         "PrecompiledHeader": "Use",
         "PrecompiledHeaderFile": "pch.h",
         "ForcedIncludeFiles": "force.h",
-        "AdditionalOptions": "/Zc:__cplusplus /MP4 /Yupch.h \"/DQUOTED=a b\"",
+        "AdditionalOptions": "/Zc:__cplusplus /MP4 /Yupch.h /WX \"/DQUOTED=a b\"",
         "CompileAs": "Default"
       },
       {
@@ -152,6 +152,8 @@ TEST(MsBuildEvaluation, MapsEvaluatedMetadataToClangClFlags) {
     EXPECT_TRUE(has(args, "/DQUOTED=a b"));
     EXPECT_FALSE(has(args, "/MP4"));
     EXPECT_FALSE(has(args, "/Yupch.h"));
+    EXPECT_FALSE(has(args, "/WX"));
+    EXPECT_TRUE(has(args, "/WX-"));
     EXPECT_EQ(args[args.size() - 2], "/c");
     EXPECT_EQ(args.back(), "C:\\p\\src\\main.cpp");
     EXPECT_TRUE(has(commands[1].arguments, "/std:c17"));

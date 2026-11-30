@@ -545,7 +545,11 @@ std::vector<CompileCommand> commandsFromEvaluation(const ProjectEvaluation& eval
         }
         for (std::string& option : splitOptions(valueOf(m, "additionaloptions"))) {
             if (!droppedOption(option)) {
-                args.push_back(std::move(option));
+                if (option == "/WX" || option == "-WX") {
+                    args.emplace_back("/WX-");
+                } else {
+                    args.push_back(std::move(option));
+                }
             }
         }
         args.emplace_back("/c");

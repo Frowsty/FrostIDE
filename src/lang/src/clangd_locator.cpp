@@ -67,6 +67,32 @@ constexpr char kPathListSeparator = ':';
     return status && status->type == io::FileType::Regular;
 }
 
+[[nodiscard]] bool isDirectory(io::IFileSystem& fs, std::string_view path) {
+    auto status = fs.status(path);
+    return status && status->type == io::FileType::Directory;
+}
+
+[[nodiscard]] std::string_view pinnedLlvmMajor() noexcept {
+    const std::string_view version = pinnedLlvmVersion();
+    const std::size_t dot = version.find('.');
+    return dot == std::string_view::npos ? version : version.substr(0, dot);
+}
+
+[[nodiscard]] std::optional<std::string> resourceDirUnder(io::IFileSystem& fs, std::string_view llvmRoot) {
+    if (llvmRoot.empty() || !io::isAbsolutePath(llvmRoot)) {
+        return std::nullopt;
+    }
+    auto candidate = io::joinPath(llvmRoot, std::format("lib/clang/{}", pinnedLlvmMajor()));
+    if (!candidate) {
+        return std::nullopt;
+    }
+    auto normalized = io::normalizePath(*candidate);
+    if (!normalized || !isDirectory(fs, *normalized)) {
+        return std::nullopt;
+    }
+    return *normalized;
+}
+
 // <directory>/<clangd name>, normalised; nullopt for a relative or malformed directory.
 [[nodiscard]] std::optional<std::string> candidateIn(std::string_view directory) {
     std::string dir(directory);
@@ -223,6 +249,45 @@ Result<ClangdLocation> findClangd(io::IFileSystem& fs, const ClangdSearch& searc
     return fail(ErrorCode::NotFound, std::move(message));
 }
 
+std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath) {
+    const std::string pinnedDir = std::format("llvm-{}", pinnedLlvmVersion());
+    if (!clangdPath.empty() && io::isAbsolutePath(clangdPath)) {
+        if (auto normalized = io::normalizePath(clangdPath)) {
+            const std::string_view exeDir = io::parentPath(*normalized);
+            if (!exeDir.empty()) {
+                // Bundled frost-clang beside llvm-<pinned>/lib/clang/<major>.
+                if (auto bundled = io::joinPath(exeDir, pinnedDir)) {
+                    if (auto found = resourceDirUnder(fs, *bundled)) {
+                        return std::move(*found);
+                    }
+                }
+                // Stock clangd under <llvmRoot>/bin/clangd.
+                const std::string_view parentDir = io::parentPath(exeDir);
+                if (auto found = resourceDirUnder(fs, parentDir)) {
+                    return std::move(*found);
+                }
+            }
+        }
+    }
+    if (const std::string llvmRoot = environment("FROST_LLVM_ROOT"); !llvmRoot.empty()) {
+        if (auto found = resourceDirUnder(fs, llvmRoot)) {
+            return std::move(*found);
+        }
+    }
+    if (const std::string sdk = environment("FROST_SDK"); !sdk.empty()) {
+        if (auto pinned = io::joinPath(sdk, pinnedDir)) {
+            if (auto found = resourceDirUnder(fs, *pinned)) {
+                return std::move(*found);
+            }
+        }
+    }
+    return {};
+}
+
+std::string_view defaultTrustedQueryDriver() noexcept {
+    return "**/gcc*,**/g++*,**/*-gcc*,**/*-g++*,**/clang++*,**/*-clang++*,**/c++,**/cc";
+}
+
 unsigned defaultClangdJobs(unsigned hardwareThreads) noexcept { return std::clamp(hardwareThreads / 2, 1U, 8U); }
 
 unsigned defaultClangdJobs() noexcept { return defaultClangdJobs(std::thread::hardware_concurrency()); }
@@ -245,6 +310,19 @@ std::vector<std::string> clangdArguments(const ClangdLaunchOptions& options,
     }
     if (compileCommands) {
         arguments.push_back("--compile-commands-dir=" + compileCommands->directory);
+    }
+    const bool hasExtraResourceDir = std::ranges::any_of(options.extraArguments, [](const std::string& extra) {
+        return extra == "--resource-dir" || extra == "-resource-dir" || extra.starts_with("--resource-dir=") ||
+               extra.starts_with("-resource-dir=");
+    });
+    if (!options.resourceDir.empty() && !hasExtraResourceDir) {
+        arguments.push_back("--resource-dir=" + options.resourceDir);
+    }
+    const bool hasExtraQueryDriver = std::ranges::any_of(options.extraArguments, [](const std::string& extra) {
+        return extra.starts_with("--query-driver") || extra.starts_with("-query-driver");
+    });
+    if (options.trusted && !options.queryDriver.empty() && !hasExtraQueryDriver) {
+        arguments.push_back("--query-driver=" + options.queryDriver);
     }
     for (const std::string& extra : options.extraArguments) {
         // Restricted mode: nothing may re-enable project config or name a driver to execute.

@@ -193,7 +193,7 @@ std::optional<SemanticCommand> semanticCommand(const llvm::json::Object& request
                                                    {"configuration", result.configuration}});
     stream.flush();
     result.identity = sha256(identity);
-    const auto driver = llvm::sys::path::filename(command.CommandLine.front());
+    const std::string driver = llvm::sys::path::filename(command.CommandLine.front()).lower();
     const bool clDriver = driver == "cl.exe" || driver == "cl" || driver == "clang-cl.exe" || driver == "clang-cl";
     const bool c =
         driver == "clang" || driver == "clang.exe" || driver == "gcc" || driver == "gcc.exe" || driver == "cc";
@@ -232,6 +232,9 @@ std::optional<SemanticCommand> semanticCommand(const llvm::json::Object& request
             (clMode && (argument.starts_with("/Yu") || argument.starts_with("/Yc")))) {
             error = "Response/plugin/module/opaque PCH command is not a textual semantic unit";
             return {};
+        }
+        if (argument == "-Werror" || (clMode && (argument == "/WX" || argument == "-WX"))) {
+            continue;
         }
         arguments.push_back(argument.str());
     }

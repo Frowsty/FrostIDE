@@ -603,6 +603,13 @@ struct ClangdService::Shared : std::enable_shared_from_this<ClangdService::Share
             governedLaunch.jobs = std::min(governedLaunch.jobs, governedJobs);
         }
 
+        if (governedLaunch.resourceDir.empty()) {
+            governedLaunch.resourceDir = findClangResourceDir(io::realFileSystem(), options.clangdPath);
+        }
+        if (governedLaunch.trusted && governedLaunch.queryDriver.empty() && location.has_value()) {
+            governedLaunch.queryDriver = std::string(defaultTrustedQueryDriver());
+        }
+
         spec.executable = options.clangdPath;
         spec.arguments = clangdArguments(governedLaunch, location);
 

@@ -103,11 +103,44 @@ std::string clangTargetForPlatform(std::string_view platform) {
 }
 
 std::vector<std::string> translatedClArguments(std::string_view commandLine) {
-    std::vector<std::string> out;
-    for (std::string& argument : splitMsvcCommandLine(commandLine)) {
-        if (!isDroppedClSwitch(argument)) {
-            out.push_back(std::move(argument));
+    std::vector<std::string> raw = splitMsvcCommandLine(commandLine);
+    std::unordered_set<std::string> forcedIncludes;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const std::string_view arg = raw[i];
+        if (arg.size() > 3 && (arg.starts_with("/FI") || arg.starts_with("-FI"))) {
+            forcedIncludes.insert(detail::pathKey(arg.substr(3)));
+        } else if ((arg == "/FI" || arg == "-FI") && i + 1 < raw.size()) {
+            forcedIncludes.insert(detail::pathKey(raw[i + 1]));
         }
+    }
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        std::string& argument = raw[i];
+        // Preserve precompiled-header declarations when /Yu<header> is dropped for clangd.
+        if (argument.size() > 3 && (argument.starts_with("/Yu") || argument.starts_with("-Yu"))) {
+            const std::string_view header = std::string_view(argument).substr(3);
+            if (!header.empty() && forcedIncludes.insert(detail::pathKey(header)).second) {
+                out.push_back("/FI" + std::string(header));
+            }
+            continue;
+        }
+        if ((argument == "/Yu" || argument == "-Yu") && i + 1 < raw.size() && !raw[i + 1].empty() &&
+            !raw[i + 1].starts_with('/') && !raw[i + 1].starts_with('-')) {
+            const std::string_view header = raw[++i];
+            if (forcedIncludes.insert(detail::pathKey(header)).second) {
+                out.push_back("/FI" + std::string(header));
+            }
+            continue;
+        }
+        if (isDroppedClSwitch(argument)) {
+            continue;
+        }
+        // Keep Clang-only warnings from becoming hard red errors in MSVC solutions built with /WX.
+        if (argument == "/WX" || argument == "-WX") {
+            out.emplace_back("/WX-");
+            continue;
+        }
+        out.push_back(std::move(argument));
     }
     return out;
 }

@@ -164,10 +164,13 @@ TEST(ClangdArguments, CarryThePolicyFlags) {
         .directory = dir("db"),
         .file = frost::io::joinPath(dir("db"), "compile_commands.json").value(),
         .source = frost::lang::CompileCommandsSource::Existing};
-    const auto arguments = frost::lang::clangdArguments(
-        frost::lang::ClangdLaunchOptions{
-            .backgroundIndex = true, .jobs = 3, .logLevel = "error", .extraArguments = {"--x"}},
-        location);
+    const auto arguments = frost::lang::clangdArguments(frost::lang::ClangdLaunchOptions{.backgroundIndex = true,
+                                                                                         .jobs = 3,
+                                                                                         .logLevel = "error",
+                                                                                         .resourceDir = {},
+                                                                                         .queryDriver = {},
+                                                                                         .extraArguments = {"--x"}},
+                                                        location);
     // Untrusted (the default): restricted mode.
     EXPECT_EQ(arguments,
               (std::vector<std::string>{"--background-index", "--header-insertion=never", "--log=error",
@@ -191,7 +194,9 @@ TEST(ClangdArguments, TrustSelectsLimitsOrRestrictedMode) {
     const std::vector<std::string> extras{"--query-driver=C:/x/**/g++*", "--enable-config", "-query-driver=/usr/**",
                                           "--clang-tidy"};
     const auto trusted = frost::lang::clangdArguments(
-        frost::lang::ClangdLaunchOptions{.trusted = true, .extraArguments = extras}, std::nullopt);
+        frost::lang::ClangdLaunchOptions{
+            .trusted = true, .resourceDir = {}, .queryDriver = {}, .extraArguments = extras},
+        std::nullopt);
     EXPECT_TRUE(has(trusted, "--rename-file-limit=0"));
     EXPECT_TRUE(has(trusted, "--limit-references=0"));
     EXPECT_TRUE(has(trusted, "--limit-results=1000"));
@@ -200,7 +205,9 @@ TEST(ClangdArguments, TrustSelectsLimitsOrRestrictedMode) {
     EXPECT_TRUE(has(trusted, "--clang-tidy"));
 
     const auto restricted = frost::lang::clangdArguments(
-        frost::lang::ClangdLaunchOptions{.trusted = false, .extraArguments = extras}, std::nullopt);
+        frost::lang::ClangdLaunchOptions{
+            .trusted = false, .resourceDir = {}, .queryDriver = {}, .extraArguments = extras},
+        std::nullopt);
     EXPECT_TRUE(has(restricted, "--rename-file-limit=0"));
     EXPECT_TRUE(has(restricted, "--enable-config=false"));
     EXPECT_EQ(startsWith(restricted, "--limit-"), 0);
@@ -216,6 +223,43 @@ TEST(ClangdArguments, JobsFollowTheCoreCount) {
     EXPECT_EQ(frost::lang::defaultClangdJobs(8), 4U);
     EXPECT_EQ(frost::lang::defaultClangdJobs(24), 8U);
     EXPECT_GE(frost::lang::defaultClangdJobs(), 1U);
+}
+
+TEST(ClangdArguments, ResourceDirAndTrustedQueryDriverFollowPolicy) {
+    MemFs fs(frost::systemClock());
+    const std::string version(frost::lang::pinnedLlvmVersion());
+    const std::string major = version.substr(0, version.find('.'));
+    const std::string bundledRes = frost::io::joinPath(dir("app"), "llvm-" + version + "/lib/clang/" + major).value();
+    ASSERT_TRUE(fs.createDirectories(bundledRes).has_value());
+    const std::string frostClang =
+        frost::io::joinPath(dir("app"), kWindows ? "frost-clang.exe" : "frost-clang").value();
+    EXPECT_EQ(frost::lang::findClangResourceDir(fs, frostClang), bundledRes);
+
+    const std::string stockRes = frost::io::joinPath(dir("llvm"), "lib/clang/" + major).value();
+    ASSERT_TRUE(fs.createDirectories(stockRes).has_value());
+    const std::string stockClangd = frost::io::joinPath(dir("llvm"), "bin/" + kExe()).value();
+    EXPECT_EQ(frost::lang::findClangResourceDir(fs, stockClangd), stockRes);
+
+    const auto trustedArgs = frost::lang::clangdArguments(
+        frost::lang::ClangdLaunchOptions{.trusted = true,
+                                         .resourceDir = bundledRes,
+                                         .queryDriver = std::string(frost::lang::defaultTrustedQueryDriver()),
+                                         .extraArguments = {}},
+        std::nullopt);
+    EXPECT_NE(std::ranges::find(trustedArgs, "--resource-dir=" + bundledRes), trustedArgs.end());
+    EXPECT_NE(std::ranges::find(trustedArgs, "--query-driver=" + std::string(frost::lang::defaultTrustedQueryDriver())),
+              trustedArgs.end());
+
+    // Restricted mode keeps --resource-dir (pinned builtin headers) while omitting --query-driver.
+    const auto restrictedArgs = frost::lang::clangdArguments(
+        frost::lang::ClangdLaunchOptions{.trusted = false,
+                                         .resourceDir = bundledRes,
+                                         .queryDriver = std::string(frost::lang::defaultTrustedQueryDriver()),
+                                         .extraArguments = {}},
+        std::nullopt);
+    EXPECT_NE(std::ranges::find(restrictedArgs, "--resource-dir=" + bundledRes), restrictedArgs.end());
+    EXPECT_EQ(
+        std::ranges::count_if(restrictedArgs, [](const std::string& a) { return a.starts_with("--query-driver"); }), 0);
 }
 
 TEST(RestartPolicy, BacksOffExponentiallyUpToTheCap) {

@@ -72,6 +72,12 @@ TEST(FindCompileCommands, SearchesTheKnownPlacesInOrder) {
     ASSERT_TRUE(none.has_value());
     EXPECT_FALSE(none->has_value());
 
+    touch(fs, under("_build/compile_commands.json"));
+    EXPECT_EQ(findCompileCommands(fs, root()).value()->directory, under("_build"));
+    touch(fs, under("build/windows-release/compile_commands.json"));
+    touch(fs, under("build/windows-debug/compile_commands.json"));
+    EXPECT_EQ(findCompileCommands(fs, root()).value()->directory, under("build/windows-debug"));
+
     touch(fs, under("cmake-build-release/compile_commands.json"));
     touch(fs, under("cmake-build-debug/compile_commands.json"));
     auto clion = findCompileCommands(fs, root());

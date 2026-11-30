@@ -101,8 +101,8 @@ TEST_F(Analyzer, EveryRegisteredRuleHasActualPositiveAndNegativeCppFixtures) {
 #ifdef _WIN32
 TEST_F(Analyzer, AcceptsTheConformingMsvcPreprocessorWithWarningsAsErrors) {
     for (const std::string option : {"/Zc:preprocessor", "-Zc:preprocessor"}) {
-        const auto native = run("int fixture_value(){return 7;}\n", "frost-null-dereference", "--analyze-unit",
-                                Json::array(), {"/WX", option});
+        const auto native = run("int fixture_value(int unused_param){return 7;}\n", "frost-null-dereference",
+                                "--analyze-unit", Json::array(), {"/W4", "/WX", option});
         EXPECT_EQ(native.stringAt("status"), "ready");
     }
 }

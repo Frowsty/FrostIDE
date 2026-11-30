@@ -79,7 +79,7 @@ class StageShTest(TempDirTestCase):
     def _fake_sdk(self, root: Path | None = None) -> Path:
         """An SDK root holding every bundled tool, LuaLS with an install marker and a stale log."""
         sdk = (root or self.tmp) / "sdk"
-        for name in (f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-scan-deps", f"{LLDB}/bin/lldb-dap", f"{LLDB}/bin/lldb-argdumper",
+        for name in (f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-tidy", f"{LLVM}/bin/clang-scan-deps", f"{LLDB}/bin/lldb-dap", f"{LLDB}/bin/lldb-argdumper",
                      f"{LUALS}/bin/lua-language-server"):
             self._executable(sdk / name, b"fixture " + name.encode())
         vendor_members = ("bin/lua-language-server", "LICENSE", "main.lua", "script/files.lua", "meta/template/math.lua")
@@ -150,7 +150,7 @@ class StageShTest(TempDirTestCase):
                      "qt/lib/libQt6Core.so.6", "qt/plugins/platforms/libqxcb.so",
                      "qt/plugins/platforms/libqoffscreen.so", "qt/plugins/tls/libqopensslbackend.so",
                      "unity/com.frostide.editor/package.json",
-                     f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-scan-deps", f"{LLVM}/lib/clang/23/include/stddef.h", f"{LLDB}/bin/lldb-dap",
+                     f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-tidy", f"{LLVM}/bin/clang-scan-deps", f"{LLVM}/lib/clang/23/include/stddef.h", f"{LLDB}/bin/lldb-dap",
                      f"{LLDB}/bin/lldb-argdumper", f"{LLDB}/lib/liblldb.so.23.1.4", f"{LUALS}/bin/lua-language-server",
                      f"{LUALS}/main.lua", f"{LUALS}/script/files.lua"):
             self.assertTrue((destination / name).is_file(), name)
@@ -226,7 +226,7 @@ class StageShTest(TempDirTestCase):
         self.assertEqual((cached_stage / "licenses/ICU.txt").read_bytes(), notice_bytes)
 
     def test_a_missing_bundled_tool_fails_before_staging(self) -> None:
-        cases = {"clang-scan-deps": f"{LLVM}/bin/clang-scan-deps", "LLVM coverage tool": f"{LLVM}/bin/llvm-cov", "clangd": f"{LLVM}/bin/clangd", "clangd resource directory": f"{LLVM}/lib/clang",
+        cases = {"clang-scan-deps": f"{LLVM}/bin/clang-scan-deps", "LLVM coverage tool": f"{LLVM}/bin/llvm-cov", "clangd": f"{LLVM}/bin/clangd", "clang-tidy": f"{LLVM}/bin/clang-tidy", "clangd resource directory": f"{LLVM}/lib/clang",
                  "lldb-dap file": f"{LLDB}/bin/lldb-dap"}
         for tool, missing in cases.items():
             with self.subTest(tool=tool), tempfile.TemporaryDirectory(dir=self.tmp) as scratch:

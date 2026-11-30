@@ -46,6 +46,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <format>
@@ -95,6 +96,41 @@ std::string cacheNameFor(std::string_view root) {
     std::ranges::replace_if(name, [](char c) { return !std::isalnum(static_cast<unsigned char>(c)); }, '_');
     return std::format("{}-{:016x}", name.empty() ? std::string("root") : name,
                        std::hash<std::string>{}(lang::documentKey(root)));
+}
+
+std::vector<std::string> workspaceFallbackIncludes(io::IFileSystem& fs, std::string_view root) {
+    std::vector<std::string> flags;
+    if (root.empty())
+        return flags;
+    flags.push_back("-I" + std::string(root));
+    for (const std::string_view sub : {"include", "src"}) {
+        if (auto dir = io::joinPath(root, sub)) {
+            auto status = fs.status(*dir);
+            if (status && status->type == io::FileType::Directory)
+                flags.push_back("-I" + std::move(*dir));
+        }
+    }
+    return flags;
+}
+
+bool isUnambiguousCppExtension(std::string_view extension) noexcept {
+    static constexpr std::array<std::string_view, 13> kCpp{".cc",  ".cpp", ".cxx", ".c++", ".cppm", ".ixx", ".hh",
+                                                           ".hpp", ".hxx", ".h++", ".inl", ".ipp",  ".tpp"};
+    return std::ranges::find(kCpp, extension) != kCpp.end();
+}
+
+bool isCppHeaderExtension(std::string_view extension) noexcept {
+    static constexpr std::array<std::string_view, 8> kHeaders{".h",   ".hh",  ".hpp", ".hxx",
+                                                              ".h++", ".inl", ".ipp", ".tpp"};
+    return std::ranges::find(kHeaders, extension) != kHeaders.end();
+}
+
+bool textLooksLikeCpp(std::string_view source) noexcept {
+    for (const std::string_view marker : {"std::", "namespace ", "class ", "template<", "template <", "constexpr "}) {
+        if (source.find(marker) != std::string_view::npos)
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -426,6 +462,12 @@ void Workbench::startClangd(const std::string& root) {
     };
     options.compileCommands = m_compileCommands;
     options.requireCompileCommands = m_unreal != nullptr;
+    if (const auto includes = workspaceFallbackIncludes(m_services.fs, root); !includes.empty()) {
+        lang::Json fallbackFlags = lang::Json::array();
+        for (const std::string& flag : includes)
+            fallbackFlags.push(flag);
+        options.initializationOptions = lang::Json::object().set("fallbackFlags", std::move(fallbackFlags));
+    }
     const auto generation = m_clangdGeneration;
     // The owned server supervisors are joined before Workbench's QObject base is destroyed;
     // this worker callback only posts, and the queued GUI callback rechecks the controller.
@@ -442,12 +484,38 @@ void Workbench::startClangd(const std::string& root) {
                         self->m_language->structureChanged();
                     // Reads the new server's database for languageReadiness before anyone asks, under
                     // the spelling clangdUsesFallbackFlags looks it up by (normalised <dir>/name).
-                    if (self->m_clangd && self->m_clangd->state() == lang::ClangdState::Running)
+                    if (self->m_clangd && self->m_clangd->state() == lang::ClangdState::Running) {
                         if (const auto location = self->m_clangd->compileCommands()) {
                             auto joined = io::joinPath(location->directory, "compile_commands.json");
                             if (auto file = joined ? io::normalizePath(*joined) : joined)
                                 (void)self->compileDatabaseState(*file);
                         }
+                        for (DocumentEditorView* view : self->m_editors->uniqueDocumentViews()) {
+                            if (!isCFamilySource(view->path()) || self->clangdUsesFallbackFlags(view->path()) != true)
+                                continue;
+                            const std::string ext = extensionOf(view->path());
+                            const bool cppFile =
+                                isUnambiguousCppExtension(ext) ||
+                                (ext == ".h" && textLooksLikeCpp(view->document().document().text().text()));
+                            if (!cppFile)
+                                continue;
+                            lang::CompileCommand fallback;
+                            fallback.directory = self->m_projectRoot.empty() ? std::string(io::parentPath(view->path()))
+                                                                             : self->m_projectRoot;
+                            fallback.file = view->path();
+                            fallback.arguments = {"clang++", "-std=c++20"};
+                            if (isCppHeaderExtension(ext)) {
+                                fallback.arguments.emplace_back("-x");
+                                fallback.arguments.emplace_back("c++-header");
+                            }
+                            for (std::string& includeFlag :
+                                 workspaceFallbackIncludes(self->m_services.fs, self->m_projectRoot))
+                                fallback.arguments.push_back(std::move(includeFlag));
+                            fallback.arguments.push_back(view->path());
+                            (void)self->m_clangd->notify("workspace/didChangeConfiguration",
+                                                         lang::compilationDatabaseChange(fallback));
+                        }
+                    }
                 },
                 Qt::QueuedConnection);
     };
@@ -712,9 +780,32 @@ void Workbench::syncClangdDocument(DocumentEditorView& view) {
         return;
     }
     const text::Document& document = view.document().document();
+    const auto applyCppFallbackIfNeeded = [&] {
+        if (m_clangd->state() != lang::ClangdState::Running || clangdUsesFallbackFlags(view.path()) != true)
+            return;
+        const std::string ext = extensionOf(view.path());
+        const bool cppFile =
+            isUnambiguousCppExtension(ext) || (ext == ".h" && textLooksLikeCpp(document.text().text()));
+        if (!cppFile)
+            return;
+        lang::CompileCommand fallback;
+        fallback.directory = m_projectRoot.empty() ? std::string(io::parentPath(view.path())) : m_projectRoot;
+        fallback.file = view.path();
+        fallback.arguments = {"clang++", "-std=c++20"};
+        if (isCppHeaderExtension(ext)) {
+            fallback.arguments.emplace_back("-x");
+            fallback.arguments.emplace_back("c++-header");
+        }
+        for (std::string& includeFlag : workspaceFallbackIncludes(m_services.fs, m_projectRoot))
+            fallback.arguments.push_back(std::move(includeFlag));
+        fallback.arguments.push_back(view.path());
+        (void)m_clangd->notify("workspace/didChangeConfiguration", lang::compilationDatabaseChange(fallback));
+    };
     if (auto opened = m_clangd->openDocument(view.path(), document.text()); opened) {
+        applyCppFallbackIfNeeded();
         return;
     }
+    applyCppFallbackIfNeeded();
     // Already open: a ChangeSet that continues from no known version sends the whole text.
     text::ChangeSet whole;
     whole.baseVersion = std::numeric_limits<std::uint64_t>::max();

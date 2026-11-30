@@ -86,6 +86,8 @@ TEST(ClCommandLines, EachSourceGetsTheCommandLineAsWrittenPlusTargetSystemDirect
     EXPECT_EQ(commands[1].arguments.back(), b);
     EXPECT_EQ(translatedClArguments(lines.commandLines[0].commandLine),
               (Args{"/c", "/Iinc dir", "/D", "X=1", "/EHsc", "/MDd"}));
+    EXPECT_EQ(translatedClArguments(R"(/c /Yu"pch.h" /WX /W4)"), (Args{"/c", "/FIpch.h", "/WX-", "/W4"}));
+    EXPECT_EQ(translatedClArguments(R"(/c /FIpch.h /Yupch.h /WX-)"), (Args{"/c", "/FIpch.h", "/WX-"}));
 }
 
 TEST(ClCommandLines, TheRequestCarriesTheDesignTimeGlobalPropertiesAndTheAnswerParses) {

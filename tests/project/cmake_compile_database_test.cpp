@@ -168,5 +168,25 @@ TEST(CMakeCompileDatabase, AHeaderTakesTheContextOfTheTargetChosen) {
     EXPECT_EQ(header->arguments.back(), at("shared.h"));
 }
 
+TEST(CMakeCompileDatabase, LanguageStandardIsEmittedWhenFragmentsOmitStdFlag) {
+    CMakeProject msvc = projectWith(
+        {.language = "CXX", .compilerPath = "C:/VC/cl.exe", .compilerId = "MSVC", .compilerVersion = "19.44"});
+    msvc.targets[0].compileGroups[0].flags = {"/EHsc"};
+    msvc.targets[0].compileGroups[0].languageStandard = "20";
+    msvc.targets[1].compileGroups[0].flags = {"/EHsc"};
+    msvc.targets[1].compileGroups[0].languageStandard = "23";
+    const auto msvcCommands = synthesizeCMakeCompileCommands(msvc, kWindowsShell);
+    ASSERT_EQ(msvcCommands.size(), 3U);
+    EXPECT_NE(std::ranges::find(msvcCommands[0].arguments, "/std:c++20"), msvcCommands[0].arguments.end());
+    EXPECT_NE(std::ranges::find(msvcCommands[2].arguments, "/std:c++latest"), msvcCommands[2].arguments.end());
+
+    CMakeProject gnu = projectWith({.language = "CXX", .compilerPath = "/usr/bin/g++", .compilerId = "GNU"});
+    gnu.targets[0].compileGroups[0].flags = {"-O2"};
+    gnu.targets[0].compileGroups[0].languageStandard = "20";
+    const auto gnuCommands = synthesizeCMakeCompileCommands(gnu, kPosix);
+    ASSERT_FALSE(gnuCommands.empty());
+    EXPECT_NE(std::ranges::find(gnuCommands[0].arguments, "-std=c++20"), gnuCommands[0].arguments.end());
+}
+
 } // namespace
 } // namespace frost::project

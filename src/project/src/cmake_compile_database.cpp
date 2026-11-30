@@ -145,9 +145,38 @@ std::optional<std::vector<std::string>> commandFor(const CMakeProject& project, 
     }
     if (anySystem && external)
         args.emplace_back("-external:W0");
+    bool hasStandardFlag = false;
     for (const std::string& fragment : group.flags) {
-        for (std::string& argument : splitCompileCommandFragment(fragment, options.shell))
+        for (std::string& argument : splitCompileCommandFragment(fragment, options.shell)) {
+            if (argument.starts_with("-std=") || argument.starts_with("-std:") || argument.starts_with("/std:")) {
+                hasStandardFlag = true;
+            }
             args.push_back(std::move(argument));
+        }
+    }
+    if (!hasStandardFlag && !group.languageStandard.empty()) {
+        const std::string& stdVal = group.languageStandard;
+        if (frontend == CMakeCompilerFrontend::Msvc || frontend == CMakeCompilerFrontend::ClangCl) {
+            if (cxx) {
+                if (stdVal == "14")
+                    args.emplace_back("/std:c++14");
+                else if (stdVal == "17")
+                    args.emplace_back("/std:c++17");
+                else if (stdVal == "20")
+                    args.emplace_back("/std:c++20");
+                else if (stdVal == "23" || stdVal == "26")
+                    args.emplace_back("/std:c++latest");
+            } else {
+                if (stdVal == "11")
+                    args.emplace_back("/std:c11");
+                else if (stdVal == "17")
+                    args.emplace_back("/std:c17");
+                else if (stdVal == "23")
+                    args.emplace_back("/std:clatest");
+            }
+        } else {
+            args.push_back((cxx ? "-std=c++" : "-std=c") + stdVal);
+        }
     }
     if (header && frontend == CMakeCompilerFrontend::Gnu) {
         args.emplace_back("-x");

@@ -115,6 +115,16 @@ struct ClangdSearch {
 // what was tried), InvalidArgument (the configured path is not absolute).
 [[nodiscard]] Result<ClangdLocation> findClangd(io::IFileSystem& fs, const ClangdSearch& search);
 
+// Locates the Clang builtin resource directory (lib/clang/<major>) for `clangdPath`, checking
+// the bundled layout beside `clangdPath`, the parent LLVM tree, FROST_LLVM_ROOT, and FROST_SDK.
+// Returns "" when none exists.
+[[nodiscard]] std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath);
+
+// Default --query-driver glob list for trusted workspaces with a compilation database, enabling
+// system include extraction for GCC, MinGW, MSYS2, Clang++, and cross-compilers without probing
+// clangd's synthetic fallback "clang" driver.
+[[nodiscard]] std::string_view defaultTrustedQueryDriver() noexcept;
+
 // --- Command line --------------------------------------------------------------------------------
 
 /*
@@ -132,6 +142,8 @@ struct ClangdLaunchOptions {
     unsigned jobs = 0; // 0: defaultClangdJobs().
     std::string logLevel = "error";
     bool trusted = false;                    // The workspace root is trusted (see above).
+    std::string resourceDir;                 // Optional --resource-dir passed on the real command line.
+    std::string queryDriver;                 // Optional --query-driver (trusted workspaces only).
     std::vector<std::string> extraArguments; // Appended last (filtered in restricted mode).
 };
 

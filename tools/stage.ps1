@@ -201,6 +201,7 @@ if ($QtSourceArchive) {
 $bundle = $Config -ne 'Debug' -or $BundleTools
 $llvmRel = "llvm-$($lock.windows.llvm.version)"
 $clangdSource = Join-Path $SdkRoot "$llvmRel\bin\clangd.exe"
+$clangTidySource = Join-Path $SdkRoot "$llvmRel\bin\clang-tidy.exe"
 $scanDepsSource = Join-Path $SdkRoot "$llvmRel\bin\clang-scan-deps.exe"
 $coverageTools = @('llvm-cov.exe', 'llvm-profdata.exe', 'llvm-readobj.exe')
 $clangLibSource = Join-Path $SdkRoot "$llvmRel\lib\clang"
@@ -220,6 +221,7 @@ if ($bundle) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail "missing bundled LLVM coverage tool: $path" }
     }
     if (-not (Test-Path -LiteralPath $clangdSource -PathType Leaf)) { Fail "missing bundled clangd: $clangdSource" }
+    if (-not (Test-Path -LiteralPath $clangTidySource -PathType Leaf)) { Fail "missing bundled clang-tidy: $clangTidySource" }
     if (-not (Test-Path -LiteralPath $clangLibSource -PathType Container)) {
         Fail "missing bundled clangd resource directory: $clangLibSource"
     }
@@ -324,6 +326,7 @@ if ($bundle) {
     $llvmBinDest = Join-Path $Destination "$llvmRel\bin"
     New-Item -ItemType Directory -Force -Path $llvmBinDest | Out-Null
     Copy-Item -LiteralPath $clangdSource -Destination $llvmBinDest -Force
+    Copy-Item -LiteralPath $clangTidySource -Destination $llvmBinDest -Force
     Copy-Item -LiteralPath $scanDepsSource -Destination $llvmBinDest -Force
     foreach ($tool in $coverageTools) { Copy-Item -LiteralPath (Join-Path $SdkRoot "$llvmRel\bin\$tool") -Destination $llvmBinDest -Force }
     $llvmLibDest = Join-Path $Destination "$llvmRel\lib"
@@ -427,7 +430,7 @@ else {
     Write-Host 'stage: local Debug preview; dependency source/notice packaging was not requested'
 }
 if ($bundle) {
-    foreach ($name in @("$llvmRel\bin\llvm-cov.exe", "$llvmRel\bin\llvm-profdata.exe", "$llvmRel\bin\llvm-readobj.exe", "$llvmRel\bin\clangd.exe", "$llvmRel\bin\clang-scan-deps.exe", "$lldbRel\bin\lldb-dap.exe", "$lualsRel\bin\lua-language-server.exe",
+    foreach ($name in @("$llvmRel\bin\llvm-cov.exe", "$llvmRel\bin\llvm-profdata.exe", "$llvmRel\bin\llvm-readobj.exe", "$llvmRel\bin\clangd.exe", "$llvmRel\bin\clang-tidy.exe", "$llvmRel\bin\clang-scan-deps.exe", "$lldbRel\bin\lldb-dap.exe", "$lualsRel\bin\lua-language-server.exe",
             'roslyn\FrostRoslynHost.dll', 'FrostManagedDebug\adapter\netcoredbg.exe', 'licenses\luals-LICENSE.txt')) {
         if (-not (Test-Path -LiteralPath (Join-Path $Destination $name) -PathType Leaf)) { Fail "the staged folder has no $name" }
     }

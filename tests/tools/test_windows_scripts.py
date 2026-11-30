@@ -294,7 +294,7 @@ class StageScriptTest(TempDirTestCase):
         sdk = self.tmp / "sdk"
         llvm = f"llvm-{lock['llvm']['version']}"
         llvm_major = lock["llvm"]["version"].split(".")[0]
-        files = [f"{llvm}/bin/{tool}.exe" for tool in ("clangd", "clang-scan-deps", "llvm-cov", "llvm-profdata", "llvm-readobj")]
+        files = [f"{llvm}/bin/{tool}.exe" for tool in ("clangd", "clang-tidy", "clang-scan-deps", "llvm-cov", "llvm-profdata", "llvm-readobj")]
         files += [f"{llvm}/lib/clang/{llvm_major}/include/stddef.h",
                  f"lldb-{lock['lldb']['version']}/bin/lldb-dap.exe",
                  f"lldb-{lock['lldb']['version']}/bin/liblldb.dll",
@@ -423,7 +423,7 @@ class StageScriptTest(TempDirTestCase):
         llvm_major = lock["llvm"]["version"].split(".")[0]
         result = self._stage(build, destination, *self._fake_tools())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for name in (f"{llvm}/bin/clangd.exe", f"{llvm}/bin/clang-scan-deps.exe",
+        for name in (f"{llvm}/bin/clangd.exe", f"{llvm}/bin/clang-tidy.exe", f"{llvm}/bin/clang-scan-deps.exe",
                      f"{llvm}/bin/llvm-cov.exe", f"{llvm}/bin/llvm-profdata.exe", f"{llvm}/bin/llvm-readobj.exe",
                      f"{llvm}/lib/clang/{llvm_major}/include/stddef.h",
                      f"lldb-{lock['lldb']['version']}/bin/liblldb.dll", f"{luals}/bin/lua-language-server.exe",
@@ -461,6 +461,7 @@ class StageScriptTest(TempDirTestCase):
     def test_a_missing_bundled_tool_fails_before_staging(self) -> None:
         lock = json.loads((TOOLS.parent / "sdk" / "sdk.lock.json").read_text(encoding="utf-8"))["windows"]
         cases = {"clangd": f"sdk/llvm-{lock['llvm']['version']}/bin/clangd.exe",
+                 "clang-tidy": f"sdk/llvm-{lock['llvm']['version']}/bin/clang-tidy.exe",
                  "clang-scan-deps": f"sdk/llvm-{lock['llvm']['version']}/bin/clang-scan-deps.exe",
                  "LLVM coverage tool": f"sdk/llvm-{lock['llvm']['version']}/bin/llvm-cov.exe",
                  "lldb-dap": f"sdk/lldb-{lock['lldb']['version']}/bin/liblldb.dll",

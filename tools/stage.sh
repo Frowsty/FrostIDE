@@ -131,10 +131,12 @@ if [[ "$config" == Release ]]; then
     [[ ! -e "$symbol_archive" || $force -eq 1 ]] || fail "symbol archive already exists: $symbol_archive"
 fi
 clangd="$sdk_root/$llvm_rel/bin/clangd"
+clang_tidy="$sdk_root/$llvm_rel/bin/clang-tidy"
 scan_deps="$sdk_root/$llvm_rel/bin/clang-scan-deps"
 clang_lib="$sdk_root/$llvm_rel/lib/clang"
 [[ -f "$scan_deps" ]] || fail "missing bundled clang-scan-deps: $scan_deps"
 [[ -f "$clangd" ]] || fail "missing bundled clangd: $clangd"
+[[ -f "$clang_tidy" ]] || fail "missing bundled clang-tidy: $clang_tidy"
 [[ -d "$clang_lib" ]] || fail "missing bundled clangd resource directory: $clang_lib"
 for name in bin/lldb-dap bin/lldb-argdumper; do
     [[ -f "$sdk_root/$lldb_rel/$name" ]] || fail "missing bundled lldb-dap file: $sdk_root/$lldb_rel/$name"
@@ -193,6 +195,7 @@ cp -R -- "$REPO/integrations/unity/com.frostide.editor" "$dest/unity/" || fail "
 mkdir -p -- "$dest/$llvm_rel/bin" "$dest/$llvm_rel/lib" "$dest/$lldb_rel/bin" "$dest/$lldb_rel/lib"
 cp -- "$scan_deps" "$dest/$llvm_rel/bin/" || fail "cannot copy clang-scan-deps"
 cp -- "$clangd" "$dest/$llvm_rel/bin/" || fail "cannot copy clangd"
+cp -- "$clang_tidy" "$dest/$llvm_rel/bin/" || fail "cannot copy clang-tidy"
 for tool in llvm-cov llvm-profdata; do
     cp -- "$sdk_root/$llvm_rel/bin/$tool" "$dest/$llvm_rel/bin/" || fail "cannot copy LLVM coverage tool $tool"
 done
@@ -209,7 +212,7 @@ cp -- "$dest/$luals_rel/LICENSE" "$dest/licenses/luals-LICENSE.txt"
 # 6. The checks: every staged executable is its source's bytes, and frost's libraries resolve.
 for pair in "frost_held_read:$bin_dir/frost_held_read" "frostide-mcp:$bin_dir/frostide-mcp" "frost-snapshot-validator:$bin_dir/frost-snapshot-validator" "frost:$bin_dir/frost" "crashpad_handler:$bin_dir/crashpad_handler" "frost-extension-sandbox:$bin_dir/frost-extension-sandbox" \
             "$llvm_rel/bin/llvm-cov:$sdk_root/$llvm_rel/bin/llvm-cov" "$llvm_rel/bin/llvm-profdata:$sdk_root/$llvm_rel/bin/llvm-profdata" \
-            "$llvm_rel/bin/clang-scan-deps:$scan_deps" "$llvm_rel/bin/clangd:$clangd" "$lldb_rel/bin/lldb-dap:$sdk_root/$lldb_rel/bin/lldb-dap"; do
+            "$llvm_rel/bin/clang-scan-deps:$scan_deps" "$llvm_rel/bin/clangd:$clangd" "$llvm_rel/bin/clang-tidy:$clang_tidy" "$lldb_rel/bin/lldb-dap:$sdk_root/$lldb_rel/bin/lldb-dap"; do
     staged="$dest/${pair%%:*}"
     [[ -x "$staged" ]] || fail "the staged $staged is missing or not executable"
     cmp -s -- "$staged" "${pair#*:}" || fail "the staged ${pair%%:*} differs from ${pair#*:}"
