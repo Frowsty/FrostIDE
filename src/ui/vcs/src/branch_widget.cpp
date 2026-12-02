@@ -24,6 +24,8 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace frost::ui {
 namespace {
 
@@ -190,33 +192,56 @@ void BranchStatusWidget::runItem(const QVariant& data) {
         promptRenameBranch(value.mid(7));
     } else if (value.startsWith(QStringLiteral("delete:"))) {
         const QString branch = value.mid(7);
+        QPointer<BranchStatusWidget> self(this);
+        QPointer<GitController> controller(m_controller);
+        const auto answer =
+            QMessageBox::warning(window(), tr("Delete Branch"), tr("Delete local branch '%1'?").arg(branch),
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes || !self || !controller) {
+            return;
+        }
         emit deleteBranchRequested(branch);
-        m_controller->deleteBranch(branch, false);
+        controller->deleteBranch(branch, false);
     }
 }
 
 void BranchStatusWidget::populateBranchSubmenu(QMenu* branchMenu, const QString& branchName, bool isLocal) {
-    QAction* checkoutAct = branchMenu->addAction(tr("Checkout"));
-    connect(checkoutAct, &QAction::triggered, this,
-            [this, branchName] { runItem(QStringLiteral("checkout:") + branchName); });
+    bool isCurrent = false;
+    if (isLocal && m_controller != nullptr) {
+        for (const vcs::GitBranch& branch : m_controller->branches()) {
+            if (!branch.remote && branch.current && qs(branch.name) == branchName) {
+                isCurrent = true;
+                break;
+            }
+        }
+    }
+    if (!isCurrent) {
+        QAction* checkoutAct = branchMenu->addAction(tr("Checkout"));
+        connect(checkoutAct, &QAction::triggered, this,
+                [this, branchName] { runItem(QStringLiteral("checkout:") + branchName); });
 
-    QAction* mergeAct = branchMenu->addAction(tr("Merge '%1' into Current").arg(branchName));
-    connect(mergeAct, &QAction::triggered, this,
-            [this, branchName] { runItem(QStringLiteral("merge:") + branchName); });
+        QAction* mergeAct = branchMenu->addAction(tr("Merge '%1' into Current").arg(branchName));
+        connect(mergeAct, &QAction::triggered, this,
+                [this, branchName] { runItem(QStringLiteral("merge:") + branchName); });
 
-    QAction* rebaseAct = branchMenu->addAction(tr("Rebase Current onto '%1'").arg(branchName));
-    connect(rebaseAct, &QAction::triggered, this,
-            [this, branchName] { runItem(QStringLiteral("rebase:") + branchName); });
+        QAction* rebaseAct = branchMenu->addAction(tr("Rebase Current onto '%1'").arg(branchName));
+        connect(rebaseAct, &QAction::triggered, this,
+                [this, branchName] { runItem(QStringLiteral("rebase:") + branchName); });
+    }
 
     if (isLocal) {
-        branchMenu->addSeparator();
+        if (!isCurrent) {
+            branchMenu->addSeparator();
+        }
         QAction* renameAct = branchMenu->addAction(tr("Rename Branch..."));
         connect(renameAct, &QAction::triggered, this,
                 [this, branchName] { runItem(QStringLiteral("rename:") + branchName); });
 
-        QAction* deleteAct = branchMenu->addAction(tr("Delete Branch"));
-        connect(deleteAct, &QAction::triggered, this,
-                [this, branchName] { runItem(QStringLiteral("delete:") + branchName); });
+        if (!isCurrent) {
+            QAction* deleteAct = branchMenu->addAction(tr("Delete Branch"));
+            connect(deleteAct, &QAction::triggered, this,
+                    [this, branchName] { runItem(QStringLiteral("delete:") + branchName); });
+        }
     }
 }
 
@@ -290,7 +315,12 @@ void BranchStatusWidget::promptRenameBranch(const QString& branch) {
     if (!m_controller || branch.isEmpty()) {
         return;
     }
-    QDialog dialog(window());
+    QPointer<BranchStatusWidget> self(this);
+    QPointer<GitController> controller(m_controller);
+    QDialog dialog;
+    if (QWidget* owner = window()) {
+        QObject::connect(owner, &QObject::destroyed, &dialog, &QDialog::reject);
+    }
     dialog.setWindowTitle(tr("Rename Branch '%1'").arg(branch));
     auto* layout = new QVBoxLayout(&dialog);
     auto* form = new QFormLayout();
@@ -304,11 +334,11 @@ void BranchStatusWidget::promptRenameBranch(const QString& branch) {
     installDialogChrome(&dialog, false);
     nameEdit->selectAll();
     nameEdit->setFocus();
-    if (dialog.exec() == QDialog::Accepted) {
+    if (dialog.exec() == QDialog::Accepted && self && controller) {
         const QString newName = nameEdit->text().trimmed();
         if (!newName.isEmpty() && newName != branch) {
-            emit renameBranchRequested(branch, newName);
-            m_controller->renameBranch(branch, newName);
+            emit self->renameBranchRequested(branch, newName);
+            controller->renameBranch(branch, newName);
         }
     }
 }
@@ -317,7 +347,12 @@ void BranchStatusWidget::promptStashChanges() {
     if (!m_controller) {
         return;
     }
-    QDialog dialog(window());
+    QPointer<BranchStatusWidget> self(this);
+    QPointer<GitController> controller(m_controller);
+    QDialog dialog;
+    if (QWidget* owner = window()) {
+        QObject::connect(owner, &QObject::destroyed, &dialog, &QDialog::reject);
+    }
     dialog.setWindowTitle(tr("Stash Changes"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* form = new QFormLayout();
@@ -334,8 +369,8 @@ void BranchStatusWidget::promptStashChanges() {
     layout->addWidget(buttons);
     installDialogChrome(&dialog, false);
     messageEdit->setFocus();
-    if (dialog.exec() == QDialog::Accepted) {
-        m_controller->stashPush(messageEdit->text().trimmed(), untrackedCheck->isChecked());
+    if (dialog.exec() == QDialog::Accepted && self && controller) {
+        controller->stashPush(messageEdit->text().trimmed(), untrackedCheck->isChecked());
     }
 }
 
@@ -345,20 +380,37 @@ void BranchStatusWidget::promptUnstashChanges() {
     }
     QPointer<BranchStatusWidget> self(this);
     m_controller->readStashes([self](Result<std::vector<vcs::GitStashEntry>> result) {
-        if (!self || !self->m_controller || !result) {
+        if (!self || !self->m_controller) {
             return;
         }
-        QDialog dialog(self->window());
+        if (!result) {
+            const QString errorText = qs(result.error().message());
+            self->m_lastError = errorText;
+            self->refresh();
+            QMessageBox::warning(self->window(), tr("Unstash Changes"),
+                                 tr("Could not read saved stashes:\n%1").arg(errorText));
+            return;
+        }
+        QDialog dialog;
+        if (QWidget* owner = self->window()) {
+            QObject::connect(owner, &QObject::destroyed, &dialog, &QDialog::reject);
+        }
         dialog.setWindowTitle(tr("Unstash Changes"));
         auto* layout = new QVBoxLayout(&dialog);
         auto* list = new QListWidget(&dialog);
-        for (const vcs::GitStashEntry& entry : *result) {
-            auto* item = new QListWidgetItem(QStringLiteral("%1: %2").arg(qs(entry.ref), qs(entry.message)), list);
-            item->setData(Qt::UserRole, entry.index);
-        }
-        if (list->count() > 0) {
-            list->setCurrentRow(0);
-        }
+        const auto populateList = [list](const std::vector<vcs::GitStashEntry>& entries) {
+            list->clear();
+            for (const vcs::GitStashEntry& entry : entries) {
+                const QString message = qs(entry.message);
+                auto* item = new QListWidgetItem(QStringLiteral("%1: %2").arg(qs(entry.ref), message), list);
+                item->setData(Qt::UserRole, entry.index);
+                item->setData(Qt::UserRole + 1, message);
+            }
+            if (list->count() > 0) {
+                list->setCurrentRow(0);
+            }
+        };
+        populateList(*result);
         layout->addWidget(new QLabel(tr("Saved Stashes:"), &dialog));
         layout->addWidget(list);
         auto* btnRow = new QHBoxLayout();
@@ -366,10 +418,15 @@ void BranchStatusWidget::promptUnstashChanges() {
         auto* applyBtn = new QPushButton(tr("Apply Stash"), &dialog);
         auto* dropBtn = new QPushButton(tr("Drop Stash"), &dialog);
         auto* closeBtn = new QPushButton(tr("Close"), &dialog);
-        const bool hasStashes = list->count() > 0;
-        popBtn->setEnabled(hasStashes);
-        applyBtn->setEnabled(hasStashes);
-        dropBtn->setEnabled(hasStashes);
+        const auto updateButtons = [list, popBtn, applyBtn, dropBtn] {
+            const bool hasSelection = list->count() > 0 && list->currentItem() != nullptr;
+            popBtn->setEnabled(hasSelection);
+            applyBtn->setEnabled(hasSelection);
+            dropBtn->setEnabled(hasSelection);
+        };
+        updateButtons();
+        QObject::connect(list, &QListWidget::currentItemChanged, &dialog,
+                         [updateButtons](QListWidgetItem*, QListWidgetItem*) { updateButtons(); });
         btnRow->addWidget(popBtn);
         btnRow->addWidget(applyBtn);
         btnRow->addWidget(dropBtn);
@@ -389,10 +446,38 @@ void BranchStatusWidget::promptUnstashChanges() {
             }
         });
         QObject::connect(dropBtn, &QPushButton::clicked, &dialog, [&] {
-            if (list->currentItem() != nullptr && self && self->m_controller) {
-                self->m_controller->stashDrop(list->currentItem()->data(Qt::UserRole).toInt());
-                delete list->takeItem(list->currentRow());
+            QListWidgetItem* current = list->currentItem();
+            if (current == nullptr || !self || !self->m_controller) {
+                return;
             }
+            const int droppedRow = list->currentRow();
+            const int droppedIndex = current->data(Qt::UserRole).toInt();
+            const QString stashLabel = current->text();
+            const auto answer = QMessageBox::warning(
+                &dialog, tr("Drop Stash"),
+                tr("Drop stash '%1'? This permanently deletes the stashed changes.").arg(stashLabel),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (answer != QMessageBox::Yes || !self || !self->m_controller) {
+                return;
+            }
+            self->m_controller->stashDrop(droppedIndex);
+            delete list->takeItem(droppedRow);
+            // Git renumbers all subsequent stashes downward after dropping `droppedIndex`.
+            for (int row = 0; row < list->count(); ++row) {
+                if (QListWidgetItem* item = list->item(row)) {
+                    const int idx = item->data(Qt::UserRole).toInt();
+                    if (idx > droppedIndex) {
+                        const int nextIdx = idx - 1;
+                        const QString msg = item->data(Qt::UserRole + 1).toString();
+                        item->setData(Qt::UserRole, nextIdx);
+                        item->setText(QStringLiteral("stash@{%1}: %2").arg(nextIdx).arg(msg));
+                    }
+                }
+            }
+            if (list->count() > 0 && list->currentRow() < 0) {
+                list->setCurrentRow(std::min(droppedRow, list->count() - 1));
+            }
+            updateButtons();
         });
         QObject::connect(closeBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
         installDialogChrome(&dialog, true);

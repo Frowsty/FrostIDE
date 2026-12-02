@@ -27,6 +27,10 @@ public:
         m_process->closeStdin();
         release();
     }
+    void abandonStdin() noexcept override {
+        m_process->abandonStdin();
+        release();
+    }
     Result<std::size_t> readStdout(std::span<char> buffer) override {
         m_launch.wait();
         return m_process->readStdout(buffer);
@@ -37,7 +41,10 @@ public:
     Result<io::ProcessResult> communicate(std::string_view input, IClock::Duration timeout) override {
         return m_process->communicate(input, timeout);
     }
-    void abandonOutput() noexcept override { m_process->abandonOutput(); }
+    void abandonOutput() noexcept override {
+        m_process->abandonOutput();
+        release();
+    }
 
 private:
     void release() {

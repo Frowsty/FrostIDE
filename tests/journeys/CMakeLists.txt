@@ -17,55 +17,58 @@ if(WIN32 AND NOT Python3_EXECUTABLE AND DEFINED ENV{FROST_SDK} AND EXISTS "$ENV{
 endif()
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 
-# j1_cmake: open, presets, configure, clangd on the owned database, Go to Definition in three
-# modules, a seeded build error in Problems, fix, rebuild and clean (j1_cmake.py's header).
-add_test(NAME journeys.j1_cmake
-    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j1_cmake.py
-            --frost $<TARGET_FILE:frost> --config $<CONFIG>
-            --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
-set_tests_properties(journeys.j1_cmake PROPERTIES
-    LABELS "corpus;integration"
-    TIMEOUT 10800
-    RESOURCE_LOCK frost_desktop
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# j2_run (RUN-2/RUN-3): the run configurations are the reply's EXECUTABLE targets; FrostEditor's,
-# edited, runs from the toolbar (built once under the corpus build lock), streams its output, and
-# Stop ends its whole process tree (j2_run.py's header). It imports j1_cmake.py's machinery.
-add_test(NAME journeys.j2_run
-    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j2_run.py
-            --frost $<TARGET_FILE:frost> --config $<CONFIG>
-            --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
-set_tests_properties(journeys.j2_run PROPERTIES
-    LABELS "corpus;integration"
-    TIMEOUT 18000
-    RESOURCE_LOCK frost_desktop
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# j3_frostengine_lua (FND-7c, FEC-10b): schema.export completion and Go to Definition / Go to C++
-# Binding on the pinned FrostEngine clone, live module require() and runtime didChangeConfiguration,
-# and Inspect Code against the lua-language-server --check oracle (j3_frostengine_lua.py's header).
-add_test(NAME journeys.j3_frostengine_lua
-    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j3_frostengine_lua.py
-            --frost $<TARGET_FILE:frost> --config $<CONFIG>
-            --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
-set_tests_properties(journeys.j3_frostengine_lua PROPERTIES
-    LABELS "corpus;integration"
-    TIMEOUT 7200
-    COST 500
-    RESOURCE_LOCK frost_desktop
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# j4 requires the Debug-only automation endpoint. A missing engine or failed authentication is a
-# failure, never a skip; it shares the desktop/corpus build lock with the earlier journeys.
+# j1_cmake, j2_run, j3_frostengine_lua and j4_engine_session require the Debug-only automation
+# endpoint (ADR 0080). All journey timeouts stay within the 3600 s corpus-tier limit enforced by
+# tools/verify.ps1 and tools/verify.sh.
 if(FROST_ENABLE_AUTOMATION_ENDPOINT AND (CMAKE_CONFIGURATION_TYPES OR CMAKE_BUILD_TYPE STREQUAL "Debug"))
+    # j1_cmake: open, presets, configure, clangd on the owned database, Go to Definition in three
+    # modules, a seeded build error in Problems, fix, rebuild and clean (j1_cmake.py's header).
+    add_test(NAME journeys.j1_cmake CONFIGURATIONS Debug
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j1_cmake.py
+                --frost $<TARGET_FILE:frost> --config $<CONFIG>
+                --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
+    set_tests_properties(journeys.j1_cmake PROPERTIES
+        LABELS "corpus;integration"
+        TIMEOUT 3600
+        RESOURCE_LOCK frost_desktop
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
+    # j2_run (RUN-2/RUN-3): the run configurations are the reply's EXECUTABLE targets; FrostEditor's,
+    # edited, runs from the toolbar (built once under the corpus build lock), streams its output, and
+    # Stop ends its whole process tree (j2_run.py's header). It imports j1_cmake.py's machinery.
+    add_test(NAME journeys.j2_run CONFIGURATIONS Debug
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j2_run.py
+                --frost $<TARGET_FILE:frost> --config $<CONFIG>
+                --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
+    set_tests_properties(journeys.j2_run PROPERTIES
+        LABELS "corpus;integration"
+        TIMEOUT 3600
+        RESOURCE_LOCK frost_desktop
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
+    # j3_frostengine_lua (FND-7c, FEC-10b): schema.export completion and Go to Definition / Go to C++
+    # Binding on the pinned FrostEngine clone, live module require() and runtime didChangeConfiguration,
+    # and Inspect Code against the lua-language-server --check oracle (j3_frostengine_lua.py's header).
+    add_test(NAME journeys.j3_frostengine_lua CONFIGURATIONS Debug
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j3_frostengine_lua.py
+                --frost $<TARGET_FILE:frost> --config $<CONFIG>
+                --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
+    set_tests_properties(journeys.j3_frostengine_lua PROPERTIES
+        LABELS "corpus;integration"
+        TIMEOUT 3600
+        COST 500
+        RESOURCE_LOCK frost_desktop
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
+    # j4 requires the Debug-only automation endpoint. A missing engine or failed authentication is a
+    # failure, never a skip; it shares the desktop/corpus build lock with the earlier journeys.
     add_test(NAME journeys.j4_engine_session CONFIGURATIONS Debug
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/j4_engine_session.py
                 --frost $<TARGET_FILE:frost> --config $<CONFIG>
                 --evidence ${CMAKE_BINARY_DIR}/journey-evidence)
     set_tests_properties(journeys.j4_engine_session PROPERTIES
         LABELS "corpus;integration"
-        TIMEOUT 18000
+        TIMEOUT 3600
         RESOURCE_LOCK frost_desktop
         ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 endif()
@@ -95,7 +98,7 @@ if(WIN32 AND FROST_ENABLE_AUTOMATION_ENDPOINT AND FROST_ENABLE_SPAWN_LOG)
             ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
         set_tests_properties(journeys.j2_msvc_r2a PROPERTIES
             LABELS "corpus;integration"
-            TIMEOUT 7200
+            TIMEOUT 3600
             RESOURCE_LOCK frost_desktop
             ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     endif()

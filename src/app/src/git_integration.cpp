@@ -1152,6 +1152,8 @@ void GitIntegration::showResolveConflictsDialog() {
         auto merged = ui::showMergeEditor(
             {.base = sides.base, .ours = sides.ours, .theirs = sides.theirs, .path = absPath},
             [&](std::string_view resolved) -> Result<void> {
+                if (!owner)
+                    return fail(ErrorCode::Cancelled, "Merge owner was closed");
                 if (applyResolved(absPath, relPath, std::string(resolved), sides))
                     return {};
                 return fail(
@@ -1159,6 +1161,8 @@ void GitIntegration::showResolveConflictsDialog() {
                     "The merge could not be applied; source changes or write/stage errors are shown in notifications");
             },
             services, &dialog);
+        if (!owner)
+            return;
         if (!merged) {
             report(merged.error().message());
             return;

@@ -16,7 +16,9 @@
 
 #include "frost/core/assert.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -54,12 +56,17 @@ public:
         T* item; // Non-null exactly when status == Success.
     };
 
-    // Creates an empty deque. `initialCapacity` is rounded up to a power of two (at least 2).
+    // Largest valid power-of-two ring capacity representable as a positive std::int64_t.
+    static constexpr std::size_t kMaxCapacity = std::size_t{1} << (sizeof(std::size_t) * 8 - 2);
+
+    // Rounds `requested` up to a power of two within [2, kMaxCapacity] without signed overflow.
+    [[nodiscard]] static constexpr std::size_t normalizedCapacity(std::size_t requested) noexcept {
+        return std::bit_ceil(std::clamp<std::size_t>(requested, 2, kMaxCapacity));
+    }
+
+    // Creates an empty deque. `initialCapacity` is rounded up to a power of two within [2, kMaxCapacity].
     explicit ChaseLevDeque(std::size_t initialCapacity = 64) {
-        std::int64_t capacity = 2;
-        while (capacity < static_cast<std::int64_t>(initialCapacity)) {
-            capacity *= 2;
-        }
+        const auto capacity = static_cast<std::int64_t>(normalizedCapacity(initialCapacity));
         m_current = std::make_unique<Ring>(capacity);
         m_ring.store(m_current.get(), std::memory_order_relaxed);
     }
@@ -186,6 +193,7 @@ private:
     // rings are freed with the deque. Their total size is below the live ring's,
     // so memory stays under twice the peak capacity.
     Ring* grow(Ring* old, std::int64_t b, std::int64_t t) {
+        FROST_ASSERT(old->capacity <= static_cast<std::int64_t>(kMaxCapacity / 2));
         auto bigger = std::make_unique<Ring>(old->capacity * 2);
         for (std::int64_t i = t; i < b; ++i) {
             // Relaxed load: owner-written slots. Store as in push(); the release

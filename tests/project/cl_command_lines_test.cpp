@@ -37,9 +37,26 @@ TEST(ClCommandLines, TheSplitterFollowsTheMsvcRuntimeRules) {
 }
 
 TEST(ClCommandLines, OnlyOutputPchParallelAndErrorReportSwitchesAreDropped) {
-    for (const char* dropped :
-         {"/Fox64\\Debug\\", "/Fdvc143.pdb", "/Fpx.pch", "/Faout", "/FAcs", "/Feapp.exe", "/Fmmap", "/FRbrowse",
-          "/Frbrowse", "/Fipre.i", "/Yupch.h", "/Ycpch.h", "/Y-", "/MP", "/MP8", "/errorReport:queue", "-Fofoo"}) {
+    for (const char* dropped : {"/Fox64\\Debug\\",
+                                "/Fdvc143.pdb",
+                                "/Fpx.pch",
+                                "/Faout",
+                                "/FAcs",
+                                "/Feapp.exe",
+                                "/Fmmap",
+                                "/FRbrowse",
+                                "/Frbrowse",
+                                "/Fipre.i",
+                                "/Yupch.h",
+                                "/Ycpch.h",
+                                "/Y-",
+                                "/MP",
+                                "/MP8",
+                                "/errorReport:queue",
+                                "-Fofoo",
+                                "/sourceDependencies",
+                                "/sourceDependencies:directives",
+                                "/ifcOutput"}) {
         EXPECT_TRUE(isDroppedClSwitch(dropped)) << dropped;
     }
     for (const char* kept :
@@ -54,7 +71,18 @@ TEST(ClCommandLines, PlatformsMapToClangTargets) {
     EXPECT_EQ(clangTargetForPlatform("WIN32"), "i686-pc-windows-msvc");
     EXPECT_EQ(clangTargetForPlatform("x86"), "i686-pc-windows-msvc");
     EXPECT_EQ(clangTargetForPlatform("ARM64"), "aarch64-pc-windows-msvc");
+    EXPECT_EQ(clangTargetForPlatform("ARM64EC"), "arm64ec-pc-windows-msvc");
+    EXPECT_EQ(clangTargetForPlatform("ARM"), "thumbv7-pc-windows-msvc");
     EXPECT_EQ(clangTargetForPlatform("Xbox"), "");
+}
+
+TEST(ClCommandLines, ConsumesSpaceSeparatedOperandsOfDroppedSwitches) {
+    EXPECT_EQ(
+        translatedClArguments(
+            R"(/c /Fo x64\Debug\a.obj /Fd x64\Debug\vc143.pdb /Fp x64\Debug\app.pch /Yc pch.h /sourceDependencies deps.json /sourceDependencies:directives dir.json /ifcOutput x64\Debug\ifc /EHsc)"),
+        (Args{"/c", "/EHsc"}));
+    // Bare /Yc without a header operand does not consume the following switch.
+    EXPECT_EQ(translatedClArguments(R"(/c /Yc /EHsc)"), (Args{"/c", "/EHsc"}));
 }
 
 TEST(ClCommandLines, EachSourceGetsTheCommandLineAsWrittenPlusTargetSystemDirectoriesAndItself) {

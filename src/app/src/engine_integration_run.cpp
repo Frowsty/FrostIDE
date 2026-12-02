@@ -10,6 +10,7 @@
 
 #include "engine_integration_internal.hpp"
 #include "engine_native_host_internal.hpp"
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -505,10 +506,11 @@ void EngineIntegration::Impl::endpointFromOutput() {
             if (physical && lang::documentKey(*physical) == originalKey)
                 instance = EngineInstanceRecord{std::string(record.stringAt("instanceId")), *physical, port,
                                                 std::move(record)};
-            if (!self)
+            QCoreApplication* app = QCoreApplication::instance();
+            if (app == nullptr)
                 return;
             QMetaObject::invokeMethod(
-                self.data(),
+                app,
                 [self, currentEpoch, expectedRoot, revision, runId, nativeLease,
                  instance = std::move(instance)]() mutable {
                     if (!self)
@@ -641,10 +643,11 @@ void EngineIntegration::Impl::refreshProjectContent() {
             });
             return engine::loadProjectContent(*fs, *launcher, request, trusted);
         }();
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, currentEpoch, expectedRoot, revision, generation, scan, content = std::move(content)]() mutable {
                 if (!self)
                     return;
@@ -697,10 +700,11 @@ void EngineIntegration::Impl::openAsset(std::string relative) {
         if (!retainEngineProjectIdentity(*fs, expectedRoot, expectedProjectKey, admission))
             return;
         auto resolved = engine::resolveProjectAsset(*fs, content, relative);
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, currentEpoch, expectedRoot, revision, generation, resolved = std::move(resolved)] {
                 if (!self || !self->m_impl->admitted(currentEpoch, expectedRoot, revision) ||
                     self->m_impl->contentGeneration != generation)
@@ -734,10 +738,11 @@ void EngineIntegration::Impl::openProjectSettingsDocument() {
         auto parent = fs->physicalPath(content.directory);
         const bool allowed =
             actual && parent && lang::documentKey(io::parentPath(*actual)) == lang::documentKey(*parent);
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, content, currentEpoch, expectedRoot, revision, generation, allowed] {
                 if (!self || !self->m_impl->admitted(currentEpoch, expectedRoot, revision) ||
                     self->m_impl->contentGeneration != generation)

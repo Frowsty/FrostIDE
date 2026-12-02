@@ -9,6 +9,7 @@
 #include "engine_shader_language_input.hpp"
 #include "engine_shader_language_requester.hpp"
 #include "language_bridge.hpp"
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QTimer>
 
@@ -175,12 +176,13 @@ void EngineIntegration::requestShaderLanguage(const std::string& method, lang::J
     impl.background([self, fs, epoch, sessionEpoch, trust, generation, root, physicalRoot, query, program, method,
                      offset, captured, stamps, gate, operation] {
         auto input = captureShaderLanguage(*fs, physicalRoot, program, query, captured, method, offset);
-        if (!self) {
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr) {
             gate->finish(fail(ErrorCode::Cancelled));
             return;
         }
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, epoch, sessionEpoch, trust, generation, root, query, method, captured, stamps, gate, operation,
              input = std::move(input)]() mutable {
                 if (!self) {
@@ -219,12 +221,13 @@ void EngineIntegration::requestShaderLanguage(const std::string& method, lang::J
                                                   captured, stamps, gate, operation, input,
                                                   reply = std::move(*reply)]() mutable {
                             auto answer = validateShaderLanguage(*fs, input, reply, method);
-                            if (!self) {
+                            QCoreApplication* app = QCoreApplication::instance();
+                            if (app == nullptr) {
                                 gate->finish(fail(ErrorCode::Cancelled));
                                 return;
                             }
                             QMetaObject::invokeMethod(
-                                self.data(),
+                                app,
                                 [self, epoch, sessionEpoch, trust, generation, root, query, captured, stamps, gate,
                                  operation, input, answer = std::move(answer)]() mutable {
                                     if (!self) {

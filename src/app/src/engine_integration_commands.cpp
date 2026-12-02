@@ -4,6 +4,7 @@
 #include "frost/lang/uri.hpp"
 
 #include "engine_integration_internal.hpp"
+#include <QCoreApplication>
 #include <QDir>
 #include <QMetaObject>
 
@@ -59,10 +60,11 @@ Result<void> EngineIntegration::validateScript() {
                 portable.endsWith(QStringLiteral(".lua"), Qt::CaseInsensitive))
                 params = lang::Json::object().set("path", portable.toUtf8().toStdString()).set("source", source.text());
         }
-        if (!self || stop.stop_requested())
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr || stop.stop_requested())
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, currentEpoch, currentSessionEpoch, expectedRoot, revision, params = std::move(params)]() mutable {
                 if (!self || self->m_impl->sessionEpoch != currentSessionEpoch ||
                     !self->m_impl->admitted(currentEpoch, expectedRoot, revision))

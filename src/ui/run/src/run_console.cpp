@@ -9,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMetaObject>
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QScrollBar>
@@ -18,6 +19,9 @@
 #include <QVBoxLayout>
 
 #include <cstdint>
+#include <functional>
+#include <utility>
+#include <vector>
 
 namespace frost::ui {
 
@@ -38,6 +42,50 @@ QColor stderrColor(const QPalette& palette) {
 QColor systemColor(const QPalette& palette) { return palette.color(QPalette::PlaceholderText); }
 
 std::size_t streamIndex(build::RunOutputKind kind) noexcept { return static_cast<std::size_t>(kind); }
+
+// Coalesces rapid output chunks into a single queued QTextCursor edit block per event-loop turn.
+class RunConsoleBatcher final : public QObject {
+public:
+    explicit RunConsoleBatcher(QObject* parent) : QObject(parent) {
+        setObjectName(QStringLiteral("_frostRunConsoleBatcher"));
+    }
+    struct Chunk {
+        build::RunOutputKind kind;
+        QString text;
+    };
+    std::vector<Chunk> pending;
+    bool flushQueued = false;
+
+    void enqueue(build::RunOutputKind kind, QString chunk, const std::function<void()>& onFlush) {
+        if (chunk.isEmpty()) {
+            return;
+        }
+        if (!pending.empty() && pending.back().kind == kind) {
+            pending.back().text += chunk;
+        } else {
+            pending.push_back(Chunk{kind, std::move(chunk)});
+        }
+        if (!flushQueued) {
+            flushQueued = true;
+            QMetaObject::invokeMethod(
+                this,
+                [this, onFlush] {
+                    flushQueued = false;
+                    onFlush();
+                },
+                Qt::QueuedConnection);
+        }
+    }
+    void clear() { pending.clear(); }
+};
+
+RunConsoleBatcher& consoleBatcher(const RunConsole& console) {
+    if (auto* existing = static_cast<RunConsoleBatcher*>(
+            console.findChild<QObject*>(QStringLiteral("_frostRunConsoleBatcher"), Qt::FindDirectChildrenOnly))) {
+        return *existing;
+    }
+    return *new RunConsoleBatcher(const_cast<RunConsole*>(&console));
+}
 
 } // namespace
 
@@ -130,10 +178,21 @@ RunConsole::RunConsole(QWidget* parent)
     connect(wrapBtn, &QToolButton::toggled, this, [this](bool wrap) {
         m_output->setLineWrapMode(wrap ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
     });
-    connect(clearBtn, &QToolButton::clicked, m_output, &QPlainTextEdit::clear);
+    connect(clearBtn, &QToolButton::clicked, this, [this] {
+        consoleBatcher(*this).clear();
+        m_output->clear();
+    });
     connect(m_input, &QLineEdit::returnPressed, this, [this] {
         const QString line = m_input->text();
         m_input->clear();
+        // Flush any queued output before echoing input so ordering stays faithful.
+        auto& batcher = consoleBatcher(*this);
+        if (!batcher.pending.empty()) {
+            const auto chunks = std::exchange(batcher.pending, {});
+            for (const auto& chunk : chunks) {
+                appendText(chunk.kind, chunk.text);
+            }
+        }
         // The typed line is echoed like a terminal would, in the input colour (stdout's).
         appendText(build::RunOutputKind::Stdout, line + QLatin1Char('\n'));
         emit inputSubmitted(line);
@@ -143,6 +202,7 @@ RunConsole::RunConsole(QWidget* parent)
 RunConsole::~RunConsole() = default;
 
 void RunConsole::beginRun(const QString& title) {
+    consoleBatcher(*this).clear();
     m_output->clear();
     m_title->setText(title);
     m_pendingCr[0] = m_pendingCr[1] = m_pendingCr[2] = false;
@@ -171,13 +231,53 @@ void RunConsole::appendOutput(build::RunOutputKind kind, std::string_view text) 
     pendingCr = chunk.endsWith(QLatin1Char('\r'));
     chunk.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     chunk.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    appendText(kind, chunk);
+    if (chunk.isEmpty()) {
+        return;
+    }
+    auto flush = [this] {
+        auto& batcher = consoleBatcher(*this);
+        if (batcher.pending.empty()) {
+            return;
+        }
+        const auto chunks = std::exchange(batcher.pending, {});
+        QScrollBar* bar = m_output->verticalScrollBar();
+        const bool atEnd = bar->value() == bar->maximum();
+        const QPalette& palette = m_output->palette();
+        QTextCursor cursor(m_output->document());
+        cursor.beginEditBlock();
+        cursor.movePosition(QTextCursor::End);
+        for (const auto& entry : chunks) {
+            if (entry.text.isEmpty()) {
+                continue;
+            }
+            QTextCharFormat format;
+            switch (entry.kind) {
+            case build::RunOutputKind::Stdout: format.setForeground(palette.color(QPalette::Text)); break;
+            case build::RunOutputKind::Stderr: format.setForeground(stderrColor(palette)); break;
+            case build::RunOutputKind::System: format.setForeground(systemColor(palette)); break;
+            }
+            cursor.insertText(entry.text, format);
+            m_openLine = !entry.text.endsWith(QLatin1Char('\n'));
+        }
+        cursor.endEditBlock();
+        if (atEnd) {
+            bar->setValue(bar->maximum());
+        }
+    };
+    consoleBatcher(*this).enqueue(kind, std::move(chunk), std::move(flush));
 }
 
 void RunConsole::finish(const build::RunOutcome& outcome, const QString& summary) {
     m_stop->setEnabled(false);
     m_input->setEnabled(false);
     m_rerun->setEnabled(true);
+    auto& batcher = consoleBatcher(*this);
+    if (!batcher.pending.empty()) {
+        const auto chunks = std::exchange(batcher.pending, {});
+        for (const auto& chunk : chunks) {
+            appendText(chunk.kind, chunk.text);
+        }
+    }
     QString line = summary.isEmpty() ? runFinishedLine(outcome) : summary;
     appendText(build::RunOutputKind::System,
                (m_openLine ? QStringLiteral("\n\n") : QStringLiteral("\n")) + line + QLatin1Char('\n'));
@@ -188,7 +288,17 @@ void RunConsole::finish(const build::RunOutcome& outcome, const QString& summary
     }
 }
 
-QString RunConsole::text() const { return m_output->toPlainText(); }
+QString RunConsole::text() const {
+    auto& batcher = consoleBatcher(*this);
+    if (!batcher.pending.empty()) {
+        auto* self = const_cast<RunConsole*>(this);
+        const auto chunks = std::exchange(batcher.pending, {});
+        for (const auto& chunk : chunks) {
+            self->appendText(chunk.kind, chunk.text);
+        }
+    }
+    return m_output->toPlainText();
+}
 
 void RunConsole::appendText(build::RunOutputKind kind, const QString& text) {
     if (text.isEmpty()) {

@@ -493,9 +493,9 @@ void Workbench::showCppIndex(const std::string& operation, std::string symbol) {
     const QPointer<Workbench> self(this);
     const QPointer<QProgressDialog> dialog(progress);
     auto update = [self, dialog, generation](std::size_t done, std::size_t total) {
-        if (self)
+        if (QCoreApplication* app = QCoreApplication::instance())
             QMetaObject::invokeMethod(
-                self.data(),
+                app,
                 [self, dialog, generation, done, total] {
                     if (!self || !dialog || self->m_cppIndexGeneration != generation)
                         return;
@@ -507,10 +507,11 @@ void Workbench::showCppIndex(const std::string& operation, std::string symbol) {
     auto completed = [self, dialog, root, server, generation, revision = permission.revision,
                       databaseFile = job.databaseFile, stop, documentsCurrent,
                       operation](Result<IndexResult> result) mutable {
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, dialog, root, server, generation, revision, databaseFile, stop, documentsCurrent, operation,
              result = std::move(result)]() mutable {
                 if (dialog) {
@@ -635,9 +636,9 @@ void Workbench::showCppIndex(const std::string& operation, std::string symbol) {
                                         return;
                                     auto done = [self, owner, file, root, server, generation, revision, databaseFile,
                                                  stop, documentsCurrent](bool valid) {
-                                        if (self)
+                                        if (QCoreApplication* app = QCoreApplication::instance())
                                             QMetaObject::invokeMethod(
-                                                self.data(),
+                                                app,
                                                 [=] {
                                                     if (!self || !owner || stop.stop_requested() || self->m_shutDown ||
                                                         !documentsCurrent() || self->m_projectRoot != root ||
@@ -755,11 +756,11 @@ void Workbench::showCppIndex(const std::string& operation, std::string symbol) {
                             return;
                         auto done = [self, resultDialog, contextCurrent, stamps = captureIndexViews(*self->m_editors),
                                      action = std::move(action)](bool valid) {
-                            if (self)
+                            if (QCoreApplication* app = QCoreApplication::instance())
                                 QMetaObject::invokeMethod(
-                                    self.data(),
+                                    app,
                                     [self, resultDialog, contextCurrent, stamps, valid, action] {
-                                        if (!resultDialog || !valid || !contextCurrent() ||
+                                        if (!self || !resultDialog || !valid || !contextCurrent() ||
                                             !indexViewsCurrent(*self->m_editors, stamps))
                                             return;
                                         action();

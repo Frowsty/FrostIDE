@@ -3,12 +3,24 @@
 // Tests for TrustStore (frost/project/trust_store.hpp): the round trip through a real file,
 // parent/child coverage, untrust, refused paths and files, and the build gate.
 #include "frost/io/file_system.hpp"
+#include "frost/io/process.hpp"
 #include "frost/project/solution_model.hpp"
 #include "frost/project/trust_store.hpp"
 
 #include "project_test_util.hpp"
 #include "support/scratch_dir.hpp"
 #include <gtest/gtest.h>
+
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <system_error>
+
+#ifdef _WIN32
+#include "frost/io/utf.hpp"
+
+#include <windows.h>
+#endif
 
 namespace frost::project {
 namespace {
@@ -201,6 +213,52 @@ TEST(TrustStore, GatesBuildsOfTheSolution) {
     EXPECT_NE(half.error().message().find(MemTree::path("shared/Lib")), std::string::npos) << half.error().message();
     ASSERT_TRUE((*store)->trust(MemTree::path("shared")).has_value());
     EXPECT_TRUE(checkBuildTrust(**store, *model).has_value());
+}
+
+TEST(TrustStore, LinkInsideTrustedRootDoesNotInheritTrustForUntrustedTarget) {
+    frost::test::ScratchDir scratch("trust-symlink");
+    const std::string storePath = scratch.join(test::native("data/trusted-roots.txt"));
+    const std::string trustedDir = scratch.join("trusted");
+    const std::string untrustedDir = scratch.join("untrusted");
+    const std::string escapeLink = scratch.join(test::native("trusted/escape"));
+    ASSERT_TRUE(io::realFileSystem().createDirectories(trustedDir).has_value());
+    ASSERT_TRUE(io::realFileSystem().createDirectories(untrustedDir).has_value());
+    ASSERT_TRUE(
+        io::realFileSystem().writeFileAtomic(scratch.join(test::native("untrusted/secret.txt")), "x").has_value());
+
+    std::error_code linkError;
+    std::filesystem::create_directory_symlink(io::toStdPath(untrustedDir).value(), io::toStdPath(escapeLink).value(),
+                                              linkError);
+#ifdef _WIN32
+    if (linkError) {
+        // Fall back to an unprivileged NTFS directory junction when Developer Mode is off.
+        std::array<wchar_t, MAX_PATH> system{};
+        const UINT length = GetSystemDirectoryW(system.data(), MAX_PATH);
+        ASSERT_GT(length, 0U);
+        io::ProcessSpec spec;
+        spec.executable = io::fromWide(std::wstring_view(system.data(), length)).value() + "\\cmd.exe";
+        spec.arguments = {"/c", "mklink", "/J", escapeLink, untrustedDir};
+        spec.stderrMode = io::Stdio::MergeIntoStdout;
+        const auto junction = io::runToCompletion(io::realProcessLauncher(), spec, "", std::chrono::seconds{30});
+        ASSERT_TRUE(junction.has_value()) << junction.error().describe();
+        ASSERT_EQ(junction->exitCode, 0) << junction->stdoutBytes;
+        linkError.clear();
+    }
+#endif
+    ASSERT_FALSE(linkError) << linkError.message();
+
+    auto store = TrustStore::open(io::realFileSystem(), storePath);
+    ASSERT_TRUE(store.has_value()) << store.error().describe();
+    ASSERT_TRUE((*store)->trust(trustedDir).has_value());
+
+    EXPECT_TRUE((*store)->isTrusted(trustedDir));
+    EXPECT_FALSE((*store)->isTrusted(escapeLink));
+    EXPECT_FALSE((*store)->isTrusted(scratch.join(test::native("trusted/escape/secret.txt"))));
+    EXPECT_FALSE((*store)->isTrusted(scratch.join(test::native("trusted/escape/future.cpp"))));
+
+    // Clean up junction/symlink before ScratchDir teardown.
+    std::error_code removeError;
+    std::filesystem::remove(io::toStdPath(escapeLink).value(), removeError);
 }
 
 } // namespace

@@ -29,6 +29,67 @@ using Json = rpc::Json;
 using namespace std::chrono_literals;
 constexpr std::size_t kMaxMessage = 4 * 1024 * 1024;
 constexpr std::size_t kMaxQueue = 16 * 1024 * 1024;
+constexpr std::size_t kMaxPendingOutputBytes = 256 * 1024;
+constexpr std::size_t kSoftOutputQueueDepth = 128;
+
+bool isBatchFileName(std::string_view path) noexcept {
+    while (!path.empty() && (path.back() == '.' || path.back() == ' ')) {
+        path.remove_suffix(1);
+    }
+    const std::size_t slash = path.find_last_of("\\/");
+    const std::string_view name = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
+    if (name.size() < 4) {
+        return false;
+    }
+    const std::string_view ext = name.substr(name.size() - 4);
+    const auto asciiEqual = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const char ca = a[i] >= 'A' && a[i] <= 'Z' ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = b[i] >= 'A' && b[i] <= 'Z' ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return asciiEqual(ext, ".bat") || asciiEqual(ext, ".cmd");
+}
+
+Result<void> checkNotBatchTarget(std::string_view program) {
+    if (isBatchFileName(program)) {
+        return fail(ErrorCode::Unsupported, "batch files (.bat/.cmd) cannot be launched as debug targets");
+    }
+    if (auto normalized = io::normalizePath(program); normalized && isBatchFileName(*normalized)) {
+        return fail(ErrorCode::Unsupported, "batch files (.bat/.cmd) cannot be launched as debug targets");
+    }
+    auto wideProgram = io::toWide(program);
+    if (!wideProgram) {
+        return fail(ErrorCode::InvalidArgument, "debuggee program path is not valid UTF-8");
+    }
+    if (!wideProgram->starts_with(L"\\\\?\\")) {
+        DWORD size = MAX_PATH;
+        std::wstring resolved;
+        for (;;) {
+            resolved.assign(size, L'\0');
+            const DWORD length = GetFullPathNameW(wideProgram->c_str(), size, resolved.data(), nullptr);
+            if (length == 0) {
+                return fail(ErrorCode::InvalidArgument, "failed to resolve debuggee program path");
+            }
+            if (length < size) {
+                resolved.resize(length);
+                break;
+            }
+            size = length;
+        }
+        if (auto resolvedUtf8 = io::fromWide(resolved); resolvedUtf8 && isBatchFileName(*resolvedUtf8)) {
+            return fail(ErrorCode::Unsupported, "batch files (.bat/.cmd) cannot be launched as debug targets");
+        }
+    }
+    return {};
+}
 
 bool absoluteLocal(std::string_view path, bool commandPath = false) {
     const bool localVerbatim = path.size() >= 7 && path.starts_with("\\\\?\\") && path[5] == ':' && path[6] == '\\';
@@ -200,12 +261,18 @@ public:
                 *pid == GetCurrentProcessId())
                 return fail(ErrorCode::InvalidArgument, "Attach requires a distinct live process ID");
             status = m_client->AttachProcess(0, static_cast<ULONG>(*pid), DEBUG_ATTACH_DEFAULT);
+            if (SUCCEEDED(status) && !m_terminateAttached) {
+                (void)m_client->SetProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT);
+                (void)DebugSetProcessKillOnExit(FALSE);
+            }
         } else if (m_dump) {
             auto path = io::toWide(dump);
             if (!path)
                 return std::unexpected(std::move(path.error()));
             status = m_client->OpenDumpFileWide(path->c_str(), 0);
         } else {
+            if (auto safeTarget = checkNotBatchTarget(program); !safeTarget)
+                return std::unexpected(std::move(safeTarget.error()));
             std::vector<std::string> argv;
             if (const Json* args = arguments.find("args"); args != nullptr) {
                 if (!args->isArray() || args->size() > 4096)
@@ -251,6 +318,11 @@ public:
         if (status != S_OK) {
             close();
             return std::unexpected(engineError("initial debug event", status));
+        }
+        if (m_attached && !m_terminateAttached) {
+            // Re-apply after initial attach event so the kernel debug object detaches if the adapter crashes.
+            (void)m_client->SetProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT);
+            (void)DebugSetProcessKillOnExit(FALSE);
         }
         if (!m_dump && !m_attached) {
             // Resolve unqualified main-image breakpoints before configurationDone. ReloadWide
@@ -1617,12 +1689,36 @@ private:
             std::string bytes;
             {
                 std::unique_lock lock(m_outputMutex);
-                m_outputChanged.wait(lock, [this] { return m_closed.load() || !m_output.empty(); });
+                m_outputChanged.wait(lock, [this] {
+                    return m_closed.load() || !m_output.empty() || !m_pendingConsoleOutput.empty() ||
+                           m_consoleOutputTruncated;
+                });
                 if (m_closed.load())
                     return;
-                bytes = std::move(m_output.front());
-                m_output.pop_front();
-                m_outputBytes -= bytes.size();
+                if (!m_output.empty()) {
+                    bytes = std::move(m_output.front());
+                    m_output.pop_front();
+                    m_outputBytes -= bytes.size();
+                } else {
+                    if (m_sequence == std::numeric_limits<std::int64_t>::max()) {
+                        lock.unlock();
+                        stop(true);
+                        return;
+                    }
+                    std::string chunk = std::move(m_pendingConsoleOutput);
+                    m_pendingConsoleOutput.clear();
+                    if (m_consoleOutputTruncated) {
+                        chunk += "\n[debugger output truncated]\n";
+                        m_consoleOutputTruncated = false;
+                    }
+                    Json message =
+                        Json::object()
+                            .set("seq", ++m_sequence)
+                            .set("type", "event")
+                            .set("event", "output")
+                            .set("body", Json::object().set("category", "console").set("output", std::move(chunk)));
+                    bytes = rpc::encodeFrame(message.dump());
+                }
             }
             // Only this thread can block on DAP stdout. At most one bounded active frame plus
             // kMaxQueue/256 queued frames are retained. EOF/failure cancels this synchronous I/O.
@@ -1645,6 +1741,28 @@ private:
             std::scoped_lock lock(m_outputMutex);
             if (m_closed.load())
                 return;
+            // Flush coalesced console output ahead of responses/state events while queue headroom exists.
+            if ((!m_pendingConsoleOutput.empty() || m_consoleOutputTruncated) &&
+                m_output.size() < kSoftOutputQueueDepth && m_outputBytes < kMaxQueue / 2 &&
+                m_sequence < std::numeric_limits<std::int64_t>::max() - 1) {
+                std::string chunk = std::move(m_pendingConsoleOutput);
+                m_pendingConsoleOutput.clear();
+                if (m_consoleOutputTruncated) {
+                    chunk += "\n[debugger output truncated]\n";
+                    m_consoleOutputTruncated = false;
+                }
+                Json outputEvent =
+                    Json::object()
+                        .set("seq", ++m_sequence)
+                        .set("type", "event")
+                        .set("event", "output")
+                        .set("body", Json::object().set("category", "console").set("output", std::move(chunk)));
+                std::string outputBytes = rpc::encodeFrame(outputEvent.dump());
+                if (outputBytes.size() <= kMaxMessage && m_outputBytes + outputBytes.size() <= kMaxQueue) {
+                    m_outputBytes += outputBytes.size();
+                    m_output.push_back(std::move(outputBytes));
+                }
+            }
             if (m_sequence == std::numeric_limits<std::int64_t>::max()) {
                 overflow = true;
             } else {
@@ -1664,6 +1782,29 @@ private:
             m_outputChanged.notify_one();
     }
     void event(std::string_view name, Json body) {
+        if (name == "output" && body.stringAt("category") == "console") {
+            const std::string_view text = body.stringAt("output");
+            if (text.empty())
+                return;
+            {
+                std::scoped_lock lock(m_outputMutex);
+                if (m_closed.load())
+                    return;
+                if (m_pendingConsoleOutput.size() < kMaxPendingOutputBytes) {
+                    const std::size_t room = kMaxPendingOutputBytes - m_pendingConsoleOutput.size();
+                    if (text.size() > room) {
+                        m_pendingConsoleOutput.append(text.substr(0, room));
+                        m_consoleOutputTruncated = true;
+                    } else {
+                        m_pendingConsoleOutput.append(text);
+                    }
+                } else {
+                    m_consoleOutputTruncated = true;
+                }
+            }
+            m_outputChanged.notify_one();
+            return;
+        }
         write(Json::object().set("type", "event").set("event", name).set("body", std::move(body)));
     }
     void respond(const Json& request, Result<Json> result) {
@@ -1824,6 +1965,8 @@ private:
     std::condition_variable m_outputChanged;
     std::deque<std::string> m_output;
     std::size_t m_outputBytes = 0;
+    std::string m_pendingConsoleOutput;
+    bool m_consoleOutputTruncated = false;
     std::int64_t m_sequence = 0;
     std::mutex m_shutdownMutex;
     std::condition_variable m_shutdownChanged;

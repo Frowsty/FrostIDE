@@ -184,26 +184,48 @@ struct ClangdService::Shared : std::enable_shared_from_this<ClangdService::Share
 
     void setState(ClangdState next) {
         std::vector<ClosedAnalysisDocument> closed;
+        std::vector<ClosedAnalysisDocument> clearedOpen;
         {
             LockGuard lock(mutex);
             state = next;
             if (next != ClangdState::Running)
                 closed = takeAnalysisDocuments();
+            if (next == ClangdState::Restarting || next == ClangdState::Failed)
+                clearedOpen = clearOpenDocumentDiagnosticsLocked();
         }
         publishClosedAnalysis(closed);
+        publishClosedAnalysis(clearedOpen);
     }
 
     void recordError(Error error, ClangdState next) {
         log::warn(kLogCategory, "{}", error.describe());
         std::vector<ClosedAnalysisDocument> closed;
+        std::vector<ClosedAnalysisDocument> clearedOpen;
         {
             LockGuard lock(mutex);
             lastError = std::move(error);
             state = next;
             if (next != ClangdState::Running)
                 closed = takeAnalysisDocuments();
+            if (next == ClangdState::Restarting || next == ClangdState::Failed)
+                clearedOpen = clearOpenDocumentDiagnosticsLocked();
         }
         publishClosedAnalysis(closed);
+        publishClosedAnalysis(clearedOpen);
+    }
+
+    [[nodiscard]] std::vector<ClosedAnalysisDocument> clearOpenDocumentDiagnosticsLocked() FROST_REQUIRES(mutex) {
+        std::vector<ClosedAnalysisDocument> cleared;
+        cleared.reserve(documents.size());
+        for (auto& [key, document] : documents) {
+            document.diagnosedVersion.reset();
+            ClosedAnalysisDocument item;
+            item.cleared.file = document.path;
+            item.cleared.uri = document.uri;
+            item.hadRegions = inactive.erase(key) > 0;
+            cleared.push_back(std::move(item));
+        }
+        return cleared;
     }
 
     [[nodiscard]] bool analysisCurrent(const AnalysisDocumentLease& lease) const FROST_REQUIRES(mutex) {
@@ -341,20 +363,33 @@ struct ClangdService::Shared : std::enable_shared_from_this<ClangdService::Share
             }
             const PositionEncoding encoding = capabilities ? capabilities->positionEncoding : PositionEncoding::Utf16;
             auto it = documents.find(documentKey(decoded->file));
-            if (it != documents.end()) {
-                OpenDocument& document = it->second;
-                document.diagnosedVersion = decoded->lspVersion;
-                const text::Snapshot* seen = &document.latest;
-                if (decoded->lspVersion) {
-                    for (const auto& [version, snapshot] : document.history) {
-                        if (version == *decoded->lspVersion) {
-                            seen = &snapshot;
-                        }
-                    }
-                    decoded->stale = *decoded->lspVersion < document.version;
-                }
-                mapToSnapshot(*decoded, *seen, encoding);
+            if (it == documents.end()) {
+                return; // Closed or unknown document: never resurrect stale diagnostics.
             }
+            OpenDocument& document = it->second;
+            const text::Snapshot* seen = nullptr;
+            if (decoded->lspVersion) {
+                if (document.diagnosedVersion && *decoded->lspVersion < *document.diagnosedVersion) {
+                    return; // Out-of-order older publish: never regress diagnosedVersion.
+                }
+                for (const auto& [version, snapshot] : document.history) {
+                    if (version == *decoded->lspVersion) {
+                        seen = &snapshot;
+                        break;
+                    }
+                }
+                if (seen == nullptr) {
+                    return; // Version evicted from history: never map onto a newer snapshot.
+                }
+                decoded->stale = *decoded->lspVersion < document.version;
+                if (decoded->stale) {
+                    return; // Suppress stale mid-edit publishes from DiagnosticsStore.
+                }
+                document.diagnosedVersion = decoded->lspVersion;
+            } else {
+                seen = &document.latest;
+            }
+            mapToSnapshot(*decoded, *seen, encoding);
         }
         diagnostics.publish(std::move(*decoded));
     }
@@ -390,13 +425,19 @@ struct ClangdService::Shared : std::enable_shared_from_this<ClangdService::Share
                 return; // Closed meanwhile.
             }
             const OpenDocument& document = it->second;
-            const text::Snapshot* seen = &document.latest;
+            const text::Snapshot* seen = nullptr;
             if (document.diagnosedVersion) {
                 for (const auto& [version, snapshot] : document.history) {
                     if (version == *document.diagnosedVersion) {
                         seen = &snapshot;
+                        break;
                     }
                 }
+                if (seen == nullptr) {
+                    return; // Snapshot for diagnosedVersion was evicted; do not map onto newer text.
+                }
+            } else {
+                seen = &document.latest;
             }
             const PositionEncoding encoding = capabilities ? capabilities->positionEncoding : PositionEncoding::Utf16;
             decoded->file = document.path;
@@ -604,7 +645,12 @@ struct ClangdService::Shared : std::enable_shared_from_this<ClangdService::Share
         }
 
         if (governedLaunch.resourceDir.empty()) {
-            governedLaunch.resourceDir = findClangResourceDir(io::realFileSystem(), options.clangdPath);
+            const ClangdOrigin effectiveOrigin = options.clangdOrigin.value_or([&] {
+                const std::string_view name = io::fileName(options.clangdPath);
+                return (containsIgnoreCase(name, "frost-clang")) ? ClangdOrigin::BundledFrost : ClangdOrigin::Path;
+            }());
+            governedLaunch.resourceDir =
+                findClangResourceDir(io::realFileSystem(), options.clangdPath, effectiveOrigin);
         }
         if (governedLaunch.trusted && governedLaunch.queryDriver.empty() && location.has_value()) {
             governedLaunch.queryDriver = std::string(defaultTrustedQueryDriver());

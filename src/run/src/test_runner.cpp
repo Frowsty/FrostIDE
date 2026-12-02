@@ -87,13 +87,16 @@ struct TestRunner::State {
     std::jthread worker;
     std::atomic<std::uint64_t> jobs{0};
 
+    static constexpr std::size_t kDefaultOutputLimitBytes = 32 * 1024 * 1024;
+
     /*
      * Runs `spec` to its end: stdout is collected (and passed to `onStdout` as it arrives), stderr
      * collected; `stop` ends the tree. Errors: the launcher's.
      */
     Result<ProcessOutcome> runProcess(io::ProcessSpec spec, const std::stop_token& token,
                                       const std::function<void(std::string_view)>& onStdout,
-                                      std::size_t outputLimit = 0) {
+                                      std::size_t outputLimit = kDefaultOutputLimitBytes,
+                                      bool rejectInvalidUtf8 = false) {
         struct Collector {
             std::mutex mutex;
             std::condition_variable done;
@@ -129,7 +132,7 @@ struct TestRunner::State {
         spec.killOnClose = true;
         spec.stdinMode = io::Stdio::Null;
         build::RunSessionOptions options;
-        options.rejectInvalidUtf8 = outputLimit != 0;
+        options.rejectInvalidUtf8 = rejectInvalidUtf8;
         options.terminateDescendantsOnExit = true; // Tests ctest left behind end with it.
         auto session = build::RunSession::start(launcher, spec, std::move(callbacks), clock, options);
         if (!session)
@@ -148,7 +151,9 @@ struct TestRunner::State {
         session->reset(); // Joins the session's threads; every callback has returned.
         std::lock_guard lock(collector->mutex);
         if (collector->overflow)
-            return fail(ErrorCode::Unsupported, "Lua framework output exceeded 32 MiB; owned process tree stopped");
+            return fail(ErrorCode::Unsupported,
+                        rejectInvalidUtf8 ? "Lua framework output exceeded 32 MiB; owned process tree stopped"
+                                          : "Test process output exceeded 32 MiB; owned process tree stopped");
         return std::move(collector->outcome);
     }
 
@@ -239,12 +244,14 @@ std::unique_ptr<TestRunner> TestRunner::create(io::IProcessLauncher& launcher, i
 TestRunner::TestRunner(std::shared_ptr<State> state) noexcept : m_state(std::move(state)) {}
 
 TestRunner::~TestRunner() {
+    std::stop_source stop;
     std::jthread worker;
     {
         std::lock_guard lock(m_state->mutex);
-        m_state->stop.request_stop();
+        stop = m_state->stop;
         worker = std::move(m_state->worker);
     }
+    stop.request_stop();
     if (worker.joinable())
         worker.join();
 }
@@ -837,9 +844,14 @@ Result<void> TestRunner::runGTest(const CTestSetup& setup, std::vector<GTestRunR
 }
 
 void TestRunner::cancel() {
-    std::lock_guard lock(m_state->mutex);
-    if (m_state->busy)
-        m_state->stop.request_stop();
+    std::stop_source stop;
+    {
+        std::lock_guard lock(m_state->mutex);
+        if (!m_state->busy)
+            return;
+        stop = m_state->stop;
+    }
+    stop.request_stop();
 }
 
 bool TestRunner::busy() const {
@@ -992,7 +1004,7 @@ Result<void> startLuaJob(const std::shared_ptr<TestRunner::State>& state, TestRu
                     error(plan.error());
                     return;
                 }
-                auto actual = worker.runProcess(luaSpec(*plan), stop, {}, 32 * 1024 * 1024);
+                auto actual = worker.runProcess(luaSpec(*plan), stop, {}, 32 * 1024 * 1024, true);
                 if (!actual) {
                     error(actual.error());
                     return;
@@ -1025,7 +1037,7 @@ Result<void> startLuaJob(const std::shared_ptr<TestRunner::State>& state, TestRu
             report.commandLine = displayCommandLine(*plan);
             if (!listing && handlers.onTestStarted)
                 handlers.onTestStarted(request.configuration.name);
-            auto actual = worker.runProcess(luaSpec(*plan), stop, handlers.onOutput, 32 * 1024 * 1024);
+            auto actual = worker.runProcess(luaSpec(*plan), stop, handlers.onOutput, 32 * 1024 * 1024, true);
             if (!actual) {
                 error(actual.error());
                 return;

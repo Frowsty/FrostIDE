@@ -17,12 +17,20 @@
 
 #include <algorithm>
 #include <format>
+#include <ranges>
 #include <string_view>
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
 
 #include <winternl.h>
+#else
+#include <sys/stat.h>
+
+#include <cerrno>
+
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace frost::lang {
@@ -292,6 +300,79 @@ GeneratedCommandsLease::~GeneratedCommandsLease() {
                 return;
             handles.pop_back();
         }
+#else
+        struct Fd {
+            int value = -1;
+            ~Fd() {
+                if (value >= 0)
+                    ::close(value);
+            }
+            Fd() = default;
+            explicit Fd(int fd) : value(fd) {}
+            Fd(const Fd&) = delete;
+            Fd& operator=(const Fd&) = delete;
+            Fd(Fd&& other) noexcept : value(std::exchange(other.value, -1)) {}
+            Fd& operator=(Fd&& other) noexcept {
+                if (this != &other) {
+                    if (value >= 0)
+                        ::close(value);
+                    value = std::exchange(other.value, -1);
+                }
+                return *this;
+            }
+        };
+        const auto openChildDir = [](int parentFd, std::string_view component) -> Fd {
+            if (component.empty() || component.find('/') != std::string_view::npos ||
+                component.find('\0') != std::string_view::npos || component == "." || component == "..")
+                return {};
+            const std::string name(component);
+            const int fd = ::openat(parentFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0)
+                return {};
+            Fd owned(fd);
+            struct stat st{};
+            if (::fstat(owned.value, &st) != 0 || !S_ISDIR(st.st_mode))
+                return {};
+            return owned;
+        };
+        // Open boundary without following a symlink at boundary itself, then walk every child
+        // component with openat(O_NOFOLLOW | O_DIRECTORY) so no symlink/retarget can be followed.
+        Fd boundaryFd(::open(boundary.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (boundaryFd.value < 0)
+            return;
+        struct stat boundaryStat{};
+        if (::fstat(boundaryFd.value, &boundaryStat) != 0 || !S_ISDIR(boundaryStat.st_mode))
+            return;
+        std::vector<Fd> fds;
+        fds.push_back(std::move(boundaryFd));
+        for (const std::string& component : std::views::reverse(components)) {
+            fds.push_back(openChildDir(fds.back().value, io::fileName(component)));
+            if (fds.back().value < 0)
+                return;
+        }
+        if (beforeDelete)
+            beforeDelete();
+        struct stat fileStat{};
+        if (::fstatat(fds.back().value, "compile_commands.json", &fileStat, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(fileStat.st_mode))
+                return;
+            if (::unlinkat(fds.back().value, "compile_commands.json", 0) != 0 && errno != ENOENT)
+                return;
+        } else if (errno != ENOENT) {
+            return;
+        }
+        std::vector<std::string> toRemove{directory};
+        toRemove.insert(toRemove.end(), ownedParents.begin(), ownedParents.end());
+        for (std::size_t i = 0; i < toRemove.size(); ++i) {
+            if (i >= components.size() || toRemove[i] != components[i])
+                return;
+            fds.pop_back();
+            if (fds.empty())
+                return;
+            const std::string name(io::fileName(components[i]));
+            if (::unlinkat(fds.back().value, name.c_str(), AT_REMOVEDIR) != 0)
+                return;
+        }
 #endif
     });
 }
@@ -372,7 +453,14 @@ Result<std::optional<CompileCommandsLocation>> findCompileCommands(io::IFileSyst
     if (!base) {
         return std::unexpected(std::move(base.error()));
     }
-    std::vector<std::string> candidates{*base};
+    // An explicit compile_commands.json in the workspace root always wins.
+    if (auto rootFile = io::joinPath(*base, kDatabaseName)) {
+        if (auto status = fs.status(*rootFile); status && status->type == io::FileType::Regular) {
+            return std::optional<CompileCommandsLocation>(CompileCommandsLocation{
+                .directory = *base, .file = std::move(*rootFile), .source = CompileCommandsSource::Existing});
+        }
+    }
+    std::vector<std::string> candidates;
     if (auto build = io::joinPath(*base, "build")) {
         candidates.push_back(std::move(*build));
     }
@@ -417,6 +505,10 @@ Result<std::optional<CompileCommandsLocation>> findCompileCommands(io::IFileSyst
     if (auto altBuild = io::joinPath(*base, "_build")) {
         candidates.push_back(std::move(*altBuild));
     }
+    // Prefer the most recently modified database among conventional build directories,
+    // breaking equal-mtime ties by the deterministic layout and alphabetical order above.
+    std::optional<CompileCommandsLocation> best;
+    IClock::SystemTime bestMtime{};
     for (const std::string& directory : candidates) {
         auto file = io::joinPath(directory, kDatabaseName);
         if (!file) {
@@ -424,11 +516,14 @@ Result<std::optional<CompileCommandsLocation>> findCompileCommands(io::IFileSyst
         }
         auto status = fs.status(*file);
         if (status && status->type == io::FileType::Regular) {
-            return std::optional<CompileCommandsLocation>(CompileCommandsLocation{
-                .directory = directory, .file = std::move(*file), .source = CompileCommandsSource::Existing});
+            if (!best || status->mtime > bestMtime) {
+                bestMtime = status->mtime;
+                best = CompileCommandsLocation{
+                    .directory = directory, .file = std::move(*file), .source = CompileCommandsSource::Existing};
+            }
         }
     }
-    return std::optional<CompileCommandsLocation>();
+    return best;
 }
 
 Result<std::optional<CompileCommandsLocation>> ExistingCompileCommandsProvider::locate() {
@@ -500,6 +595,12 @@ std::vector<CompileCommand> synthesizeProjectCompileCommands(const project::Solu
     }
     if (iequals(metadataOf(metadata, "conformancemode"), "true")) {
         common.emplace_back("/permissive-");
+    }
+    if (iequals(metadataOf(metadata, "runtimetypeinfo"), "false")) {
+        common.emplace_back("/GR-");
+    }
+    if (iequals(metadataOf(metadata, "openmpsupport"), "true")) {
+        common.emplace_back("/openmp");
     }
     if (iequals(characterSet, "Unicode")) {
         common.emplace_back("/DUNICODE");

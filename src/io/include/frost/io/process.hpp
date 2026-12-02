@@ -299,8 +299,8 @@ struct ContainedProcess {
  * wait()/terminate() may run concurrently from different threads; operations
  * on the same stream must not. communicate() may overlap terminate() (for cancellation),
  * but must not overlap any other call.
- * containedProcesses(), terminateContained(), releaseContainer() and
- * abandonOutput() may run concurrently with everything but communicate().
+ * containedProcesses(), terminateContained(), releaseContainer(),
+ * abandonOutput() and abandonStdin() may run concurrently with everything but communicate().
  */
 class IProcess {
 public:
@@ -378,6 +378,15 @@ public:
      * implementation does nothing.
      */
     virtual void abandonOutput() noexcept;
+
+    /*
+     * Gives up on the stdin pipe: cancels any pending writeStdin() and causes pending and later
+     * writeStdin() calls to fail with ErrorCode::Cancelled at once. Unlike closeStdin(), this is
+     * safe to call concurrently from another thread while a writer thread is blocked in writeStdin(),
+     * without closing or mutating the underlying pipe handle concurrently. Idempotent. The default
+     * implementation does nothing.
+     */
+    virtual void abandonStdin() noexcept {}
 
 protected:
     IProcess() = default;

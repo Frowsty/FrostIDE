@@ -30,6 +30,14 @@
 namespace frost::ui {
 namespace {
 
+constexpr int kMaxOutputBlocks = 50000;
+
+std::size_t trimmedBlockOffset(const QPlainTextEdit& editor, std::size_t shown) noexcept {
+    const int blocks = editor.document() ? editor.document()->blockCount() : 0;
+    const std::size_t kept = blocks > 0 ? static_cast<std::size_t>(blocks) : 0U;
+    return shown > kept ? shown - kept : 0U;
+}
+
 // Every field of a diagnostic, so equal diagnostics share a key.
 std::string diagnosticKey(const build::Diagnostic& d) {
     return std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}", static_cast<int>(d.severity), d.code, d.message,
@@ -136,6 +144,7 @@ BuildOutputPane::BuildOutputPane(QWidget* parent)
     m_editor->setPlaceholderText(
         tr("Build output appears here. Move the cursor to a diagnostic and press Enter or F4 to open its source."));
     m_editor->setUndoRedoEnabled(false);
+    m_editor->setMaximumBlockCount(kMaxOutputBlocks);
     m_editor->setLineWrapMode(QPlainTextEdit::NoWrap);
     m_editor->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -282,7 +291,11 @@ QPlainTextEdit* BuildOutputPane::editor() {
 }
 
 void BuildOutputPane::markClickable(std::size_t index) {
-    const QTextBlock block = m_editor->document()->findBlockByNumber(static_cast<int>(index));
+    const std::size_t offset = trimmedBlockOffset(*m_editor, m_shown);
+    if (index < offset) {
+        return;
+    }
+    const QTextBlock block = m_editor->document()->findBlockByNumber(static_cast<int>(index - offset));
     if (!block.isValid()) {
         return;
     }
@@ -351,10 +364,14 @@ std::optional<std::size_t> BuildOutputPane::lineAt(QPoint viewportPosition) cons
         return std::nullopt;
     }
     const int block = cursor.block().blockNumber();
-    if (block < 0 || static_cast<std::size_t>(block) >= m_shown) {
+    if (block < 0) {
         return std::nullopt;
     }
-    return static_cast<std::size_t>(block);
+    const std::size_t lineIndex = trimmedBlockOffset(*m_editor, m_shown) + static_cast<std::size_t>(block);
+    if (lineIndex >= m_shown) {
+        return std::nullopt;
+    }
+    return lineIndex;
 }
 
 bool BuildOutputPane::eventFilter(QObject* watched, QEvent* event) {
@@ -363,8 +380,11 @@ bool BuildOutputPane::eventFilter(QObject* watched, QEvent* event) {
         if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter || key->key() == Qt::Key_F4) &&
             (key->modifiers() & ~Qt::KeypadModifier) == Qt::NoModifier && !m_editor->textCursor().hasSelection()) {
             const int block = m_editor->textCursor().blockNumber();
-            if (block >= 0 && activateLine(static_cast<std::size_t>(block)))
-                return true;
+            if (block >= 0) {
+                const std::size_t lineIndex = trimmedBlockOffset(*m_editor, m_shown) + static_cast<std::size_t>(block);
+                if (lineIndex < m_shown && activateLine(lineIndex))
+                    return true;
+            }
         }
     }
     if (watched != m_editor->viewport()) {

@@ -11,6 +11,7 @@
 #include "frost/io/path.hpp"
 #include "frost/lang/json.hpp"
 #include "frost/lang/uri.hpp"
+#include "frost/project/cl_command_lines.hpp"
 #include "frost/project/solution_model.hpp"
 
 #include "msvc_flags.hpp"
@@ -211,41 +212,23 @@ constexpr std::string_view kLogCategory = "lang";
     return out;
 }
 
-// Command-line words of AdditionalOptions: whitespace-separated, double quotes group.
-[[nodiscard]] std::vector<std::string> splitOptions(std::string_view text) {
-    std::vector<std::string> out;
-    std::string current;
-    bool quoted = false;
-    bool any = false;
-    for (const char c : text) {
-        if (c == '"') {
-            quoted = !quoted;
-            any = true;
-        } else if (!quoted && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) {
-            if (any) {
-                out.push_back(std::move(current));
-                current.clear();
-                any = false;
-            }
-        } else {
-            current += c;
-            any = true;
-        }
-    }
-    if (any) {
-        out.push_back(std::move(current));
-    }
-    return out;
-}
-
-// Switches clangd must not act on: PCH creation/use, output files, parallel builds.
+// Switches clangd must not act on: PCH creation/use, output files, dependency files, parallel builds.
 [[nodiscard]] bool droppedOption(std::string_view option) noexcept {
     if (option.size() < 2 || (option[0] != '/' && option[0] != '-')) {
         return false;
     }
     const std::string_view name = option.substr(1);
     return name.starts_with('Y') || name.starts_with("Fp") || name.starts_with("Fo") || name.starts_with("Fd") ||
-           name.starts_with("MP");
+           name.starts_with("MP") || name.starts_with("sourceDependencies") || name.starts_with("ifcOutput");
+}
+
+[[nodiscard]] bool droppedOptionTakesSeparateOperand(std::string_view option) noexcept {
+    if (option.size() < 2 || (option[0] != '/' && option[0] != '-')) {
+        return false;
+    }
+    const std::string_view name = option.substr(1);
+    return name == "Fp" || name == "Fo" || name == "Fd" || name == "Yc" || name == "Yu" ||
+           name == "sourceDependencies" || name == "sourceDependencies:directives" || name == "ifcOutput";
 }
 
 [[nodiscard]] std::string valueOf(const std::map<std::string, std::string, std::less<>>& map, std::string_view key) {
@@ -501,6 +484,12 @@ std::vector<CompileCommand> commandsFromEvaluation(const ProjectEvaluation& eval
         if (iequals(valueOf(m, "treatwchar_tasbuiltintype"), "false")) {
             args.emplace_back("/Zc:wchar_t-");
         }
+        if (iequals(valueOf(m, "runtimetypeinfo"), "false")) {
+            args.emplace_back("/GR-");
+        }
+        if (iequals(valueOf(m, "openmpsupport"), "true")) {
+            args.emplace_back("/openmp");
+        }
         const std::string compileAs = lower(valueOf(m, "compileas"));
         bool cSource = isCSource(command.file);
         if (compileAs == "compileasc") {
@@ -543,13 +532,21 @@ std::vector<CompileCommand> commandsFromEvaluation(const ProjectEvaluation& eval
         } else {
             args.push_back(cxxStandard(valueOf(m, "languagestandard")));
         }
-        for (std::string& option : splitOptions(valueOf(m, "additionaloptions"))) {
-            if (!droppedOption(option)) {
-                if (option == "/WX" || option == "-WX") {
-                    args.emplace_back("/WX-");
-                } else {
-                    args.push_back(std::move(option));
+        std::vector<std::string> extraOptions = project::splitMsvcCommandLine(valueOf(m, "additionaloptions"));
+        for (std::size_t i = 0; i < extraOptions.size(); ++i) {
+            std::string& option = extraOptions[i];
+            if (droppedOption(option)) {
+                if (droppedOptionTakesSeparateOperand(option) && i + 1 < extraOptions.size() &&
+                    !extraOptions[i + 1].empty() && !extraOptions[i + 1].starts_with('/') &&
+                    !extraOptions[i + 1].starts_with('-')) {
+                    ++i;
                 }
+                continue;
+            }
+            if (option == "/WX" || option == "-WX") {
+                args.emplace_back("/WX-");
+            } else {
+                args.push_back(std::move(option));
             }
         }
         args.emplace_back("/c");
@@ -797,8 +794,12 @@ Result<std::optional<CompileCommandsLocation>> MsBuildCompileCommandsProvider::e
         return fail(ErrorCode::Cancelled, "MSBuild evaluation cancelled");
     }
     auto result = writeCompileCommandsLocation(m_fs, m_cacheDirectory, all, CompileCommandsSource::Evaluated);
-    if (result && *result)
+    if (result && *result) {
         (**result).generatedLease = m_lease;
+        if (m_options.onFinalDatabase) {
+            m_options.onFinalDatabase(**result);
+        }
+    }
     return result;
 }
 
@@ -842,10 +843,10 @@ Result<std::optional<CompileCommandsLocation>> IndependentProjectEvaluation::loc
         return fail(ErrorCode::Busy, "project trust changed during evaluation");
     if (m_final && !*m_final)
         return std::unexpected(m_final->error());
-    if (m_first)
-        return m_first;
     if (m_final)
         return **m_final;
+    if (m_first)
+        return m_first;
     return fail(ErrorCode::Cancelled, "project evaluation cancelled");
 }
 

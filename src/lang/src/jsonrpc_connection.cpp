@@ -11,6 +11,7 @@
 #include <coroutine>
 #include <deque>
 #include <format>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -21,6 +22,64 @@ namespace {
 
 // Late responses to this many cancelled requests are recognised and dropped silently.
 constexpr std::size_t kMaxRememberedCancellations = 4096;
+// Hard caps on the outgoing frame queue so a stalled language server cannot cause unbounded OOM.
+constexpr std::size_t kMaxOutgoingFrames = 4096;
+constexpr std::size_t kMaxOutgoingBytes = 64U * 1024U * 1024U;
+
+enum class SendResult { Enqueued, Closed, QueueFull };
+
+struct DidChangeMeta {
+    std::string uri;
+    std::int64_t version = 0;
+    Json contentChanges;
+    bool fullText = false;
+};
+
+struct OutgoingFrame {
+    std::string bytes;
+    bool barrier = false;              // Requests and document-lifecycle notifications block didChange coalescing.
+    std::string barrierUri;            // Non-empty for didOpen/didClose/didSave (blocks coalescing for this URI).
+    std::optional<DidChangeMeta> edit; // Set for textDocument/didChange notifications.
+};
+
+[[nodiscard]] std::optional<DidChangeMeta> extractDidChange(std::string_view method, const Json& params) {
+    if (method != "textDocument/didChange" || !params.isObject()) {
+        return std::nullopt;
+    }
+    const Json* textDoc = params.find("textDocument");
+    const Json* changes = params.find("contentChanges");
+    if (textDoc == nullptr || !textDoc->isObject() || changes == nullptr || !changes->isArray()) {
+        return std::nullopt;
+    }
+    const std::string* uri = textDoc->find("uri") ? textDoc->find("uri")->asString() : nullptr;
+    const auto version = textDoc->integerAt("version");
+    if (uri == nullptr || uri->empty() || !version) {
+        return std::nullopt;
+    }
+    bool fullText = false;
+    for (const Json& change : changes->items()) {
+        if (change.isObject() && change.find("range") == nullptr) {
+            fullText = true;
+            break;
+        }
+    }
+    return DidChangeMeta{.uri = *uri, .version = *version, .contentChanges = *changes, .fullText = fullText};
+}
+
+[[nodiscard]] std::string lifecycleBarrierUri(std::string_view method, const Json& params) {
+    if (method != "textDocument/didOpen" && method != "textDocument/didClose" && method != "textDocument/didSave") {
+        return {};
+    }
+    if (!params.isObject()) {
+        return {};
+    }
+    const Json* textDoc = params.find("textDocument");
+    if (textDoc == nullptr || !textDoc->isObject()) {
+        return {};
+    }
+    const Json* uri = textDoc->find("uri");
+    return uri != nullptr && uri->asString() != nullptr ? *uri->asString() : std::string();
+}
 
 // One request awaiting its response: a coroutine waiter or a callback, never both.
 struct PendingRequest {
@@ -113,7 +172,8 @@ struct JsonRpcConnection::State : std::enable_shared_from_this<State> {
     bool writing FROST_GUARDED_BY(mutex) = false;
     bool writeFailed FROST_GUARDED_BY(mutex) = false;
     bool closedReported FROST_GUARDED_BY(mutex) = false;
-    std::deque<std::string> outgoing FROST_GUARDED_BY(mutex);
+    std::deque<OutgoingFrame> outgoing FROST_GUARDED_BY(mutex);
+    std::size_t outgoingBytes FROST_GUARDED_BY(mutex) = 0;
     std::int64_t nextId FROST_GUARDED_BY(mutex) = 1;
     std::unordered_map<std::int64_t, std::shared_ptr<PendingRequest>> pending FROST_GUARDED_BY(mutex);
     std::unordered_set<std::int64_t> cancelled FROST_GUARDED_BY(mutex);
@@ -141,14 +201,58 @@ struct JsonRpcConnection::State : std::enable_shared_from_this<State> {
         return request;
     }
 
-    // Queues a frame; false when the connection is closed or a write failed.
-    bool send(std::string frame) {
+    // Queues a frame; coalesces superseded textDocument/didChange frames and enforces queue bounds.
+    SendResult send(OutgoingFrame frame) {
         bool start = false;
         {
             LockGuard lock(mutex);
             if (closed || writeFailed) {
-                return false;
+                return SendResult::Closed;
             }
+            if (frame.edit) {
+                // Scan backwards across notifications that do not form an ordering barrier for this URI.
+                for (OutgoingFrame& queued : std::views::reverse(outgoing)) {
+                    if (queued.barrier) {
+                        break;
+                    }
+                    if (!queued.barrierUri.empty() && queued.barrierUri == frame.edit->uri) {
+                        break;
+                    }
+                    if (queued.edit && queued.edit->uri == frame.edit->uri) {
+                        std::string replacementBytes;
+                        DidChangeMeta merged = *frame.edit;
+                        if (frame.edit->fullText) {
+                            replacementBytes = std::move(frame.bytes);
+                        } else {
+                            Json combined = queued.edit->contentChanges;
+                            for (const Json& item : frame.edit->contentChanges.items()) {
+                                combined.push(item);
+                            }
+                            merged.contentChanges = std::move(combined);
+                            merged.fullText = queued.edit->fullText;
+                            Json params = Json::object()
+                                              .set("textDocument",
+                                                   Json::object().set("uri", merged.uri).set("version", merged.version))
+                                              .set("contentChanges", merged.contentChanges);
+                            replacementBytes = notificationFrame("textDocument/didChange", std::move(params));
+                        }
+                        const std::size_t oldSize = queued.bytes.size();
+                        const std::size_t newSize = replacementBytes.size();
+                        if (newSize > oldSize && outgoingBytes - oldSize + newSize > kMaxOutgoingBytes) {
+                            return SendResult::QueueFull;
+                        }
+                        outgoingBytes = outgoingBytes - oldSize + newSize;
+                        queued.bytes = std::move(replacementBytes);
+                        queued.edit = std::move(merged);
+                        return SendResult::Enqueued;
+                    }
+                }
+            }
+            if (outgoing.size() >= kMaxOutgoingFrames || frame.bytes.size() > kMaxOutgoingBytes ||
+                outgoingBytes > kMaxOutgoingBytes - frame.bytes.size()) {
+                return SendResult::QueueFull;
+            }
+            outgoingBytes += frame.bytes.size();
             outgoing.push_back(std::move(frame));
             if (!writing) {
                 writing = true;
@@ -158,11 +262,18 @@ struct JsonRpcConnection::State : std::enable_shared_from_this<State> {
         if (start) {
             scheduler.spawn(sched::Lane::UserVisible, writerLoop(shared_from_this())).detach();
         }
-        return true;
+        return SendResult::Enqueued;
+    }
+
+    SendResult send(std::string frame, bool barrier = true) {
+        OutgoingFrame out;
+        out.bytes = std::move(frame);
+        out.barrier = barrier;
+        return send(std::move(out));
     }
 
     // Sends a response frame even while closing (the reader answers until it stops).
-    void sendResponse(const Json& message) { static_cast<void>(send(encodeFrame(message.dump()))); }
+    void sendResponse(const Json& message) { static_cast<void>(send(encodeFrame(message.dump()), false)); }
 
     void cancel(std::int64_t id) {
         std::shared_ptr<PendingRequest> request;
@@ -179,7 +290,7 @@ struct JsonRpcConnection::State : std::enable_shared_from_this<State> {
             }
             cancelled.insert(id);
         }
-        static_cast<void>(send(notificationFrame("$/cancelRequest", Json::object().set("id", id))));
+        static_cast<void>(send(notificationFrame("$/cancelRequest", Json::object().set("id", id)), false));
         request->complete(fail(ErrorCode::Cancelled, request->method + ": cancelled"));
     }
 
@@ -370,7 +481,8 @@ struct JsonRpcConnection::State : std::enable_shared_from_this<State> {
                     self->writing = false;
                     closeWrite = self->closed;
                 } else {
-                    frame = std::move(self->outgoing.front());
+                    frame = std::move(self->outgoing.front().bytes);
+                    self->outgoingBytes -= frame.size();
                     self->outgoing.pop_front();
                 }
             }
@@ -382,18 +494,22 @@ struct JsonRpcConnection::State : std::enable_shared_from_this<State> {
             }
             auto written = co_await self->stream->write(std::move(frame), self->writerStop.get_token());
             if (!written) {
+                const Error& writeError = written.error();
                 bool closedNow = false;
                 {
                     LockGuard lock(self->mutex);
                     self->writeFailed = true;
                     self->outgoing.clear();
+                    self->outgoingBytes = 0;
                     self->writing = false;
                     closedNow = self->closed;
                 }
                 if (!closedNow) {
                     self->protocolError(
-                        Error(ErrorCode::IoError, "writing to the server failed: " + written.error().message()));
+                        Error(ErrorCode::IoError, "writing to the server failed: " + writeError.message()));
                 }
+                self->closeAndFail(writeError);
+                self->readerStop.request_stop();
                 co_return;
             }
         }
@@ -427,8 +543,12 @@ sched::Task<Result<Json>> JsonRpcConnection::request(std::string method, Json pa
     if (!id) {
         co_return fail(ErrorCode::IoError, method + ": the connection is closed");
     }
-    if (!state->send(requestFrame(*id, method, std::move(params)))) {
+    const SendResult sent = state->send(requestFrame(*id, method, std::move(params)), true);
+    if (sent != SendResult::Enqueued) {
         static_cast<void>(state->unregister(*id));
+        if (sent == SendResult::QueueFull) {
+            co_return fail(ErrorCode::Busy, method + ": outgoing queue limit exceeded");
+        }
         co_return fail(ErrorCode::IoError, method + ": the connection is closed");
     }
     {
@@ -447,18 +567,47 @@ std::int64_t JsonRpcConnection::request(std::string method, Json params, std::fu
     pending->callback = std::move(done);
     pending->scheduler = &m_state->scheduler;
     const std::optional<std::int64_t> id = m_state->registerRequest(pending);
-    if (!id || !m_state->send(requestFrame(*id, pending->method, std::move(params)))) {
-        if (id) {
-            static_cast<void>(m_state->unregister(*id));
-        }
+    if (!id) {
         pending->complete(fail(ErrorCode::IoError, pending->method + ": the connection is closed"));
+        return 0;
+    }
+    const SendResult sent = m_state->send(requestFrame(*id, pending->method, std::move(params)), true);
+    if (sent != SendResult::Enqueued) {
+        static_cast<void>(m_state->unregister(*id));
+        pending->complete(sent == SendResult::QueueFull
+                              ? fail(ErrorCode::Busy, pending->method + ": outgoing queue limit exceeded")
+                              : fail(ErrorCode::IoError, pending->method + ": the connection is closed"));
         return 0;
     }
     return *id;
 }
 
+namespace {
+bool isDocumentSyncNotification(std::string_view method) noexcept {
+    return method == "textDocument/didOpen" || method == "textDocument/didChange" ||
+           method == "textDocument/didClose" || method == "textDocument/didSave";
+}
+} // namespace
+
 Result<void> JsonRpcConnection::notify(const std::string& method, Json params) {
-    if (!m_state->send(notificationFrame(method, std::move(params)))) {
+    OutgoingFrame frame;
+    frame.edit = extractDidChange(method, params);
+    frame.barrierUri = lifecycleBarrierUri(method, params);
+    frame.bytes = notificationFrame(method, std::move(params));
+    const SendResult sent = m_state->send(std::move(frame));
+    if (sent == SendResult::QueueFull) {
+        if (isDocumentSyncNotification(method)) {
+            const Error overflow(ErrorCode::Busy,
+                                 method +
+                                     ": outgoing queue limit exceeded; closing connection to prevent state divergence");
+            m_state->closeAndFail(overflow);
+            m_state->writerStop.request_stop();
+            m_state->readerStop.request_stop();
+            return std::unexpected(overflow);
+        }
+        return fail(ErrorCode::Busy, method + ": outgoing queue limit exceeded");
+    }
+    if (sent != SendResult::Enqueued) {
         return fail(ErrorCode::IoError, method + ": the connection is closed");
     }
     return {};

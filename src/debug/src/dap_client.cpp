@@ -29,6 +29,9 @@ namespace frost::debug {
 namespace {
 
 constexpr std::size_t kReadChunk = 64 * 1024;
+constexpr std::size_t kMaxStderrLineBytes = 64 * 1024;
+constexpr std::size_t kMaxOutgoingMessages = 4096;
+constexpr std::size_t kMaxOutgoingBytes = 16 * 1024 * 1024;
 // How long the reader waits for the adapter's exit code after EOF (it normally exits at once).
 constexpr auto kExitCodeWait = std::chrono::seconds(2);
 
@@ -42,30 +45,57 @@ public:
         m_stderr = std::thread([raw, output = std::move(output)] {
             std::array<char, 4096> buffer{};
             std::string line;
+            bool lineTruncated = false;
+            const auto emitLine = [](std::string_view text, bool truncated) {
+                if (text.ends_with('\r')) {
+                    text.remove_suffix(1);
+                }
+                if (!text.empty()) {
+                    if (truncated) {
+                        log::info("debug", "lldb-dap: {} [truncated]", text);
+                    } else {
+                        log::info("debug", "lldb-dap: {}", text);
+                    }
+                }
+            };
             for (;;) {
                 auto read = raw->readStderr(buffer);
                 if (!read || *read == 0) {
                     break;
                 }
+                const std::string_view chunk(buffer.data(), *read);
                 if (output.privateOutput) {
                     if (output.onStderrChunk)
-                        output.onStderrChunk(std::string_view(buffer.data(), *read));
+                        output.onStderrChunk(chunk);
                     continue; // No line accumulation or default log path for private bytes.
                 }
-                line.append(buffer.data(), *read);
-                for (std::size_t end = line.find('\n'); end != std::string::npos; end = line.find('\n')) {
-                    std::string_view text(line.data(), end);
-                    if (text.ends_with('\r')) {
-                        text.remove_suffix(1);
+                std::size_t cursor = 0;
+                while (cursor < chunk.size()) {
+                    const std::size_t nl = chunk.find('\n', cursor);
+                    const std::size_t partEnd = (nl == std::string_view::npos) ? chunk.size() : nl;
+                    const std::string_view part = chunk.substr(cursor, partEnd - cursor);
+                    if (line.size() < kMaxStderrLineBytes) {
+                        const std::size_t room = kMaxStderrLineBytes - line.size();
+                        if (part.size() > room) {
+                            line.append(part.substr(0, room));
+                            lineTruncated = true;
+                        } else {
+                            line.append(part);
+                        }
+                    } else if (!part.empty()) {
+                        lineTruncated = true;
                     }
-                    if (!text.empty()) {
-                        log::info("debug", "lldb-dap: {}", text);
+                    if (nl == std::string_view::npos) {
+                        break;
                     }
-                    line.erase(0, end + 1);
+                    emitLine(line, lineTruncated);
+                    line.clear();
+                    lineTruncated = false;
+                    cursor = nl + 1;
                 }
             }
             if (!line.empty()) {
-                log::info("debug", "lldb-dap: {}", line);
+                emitLine(line, lineTruncated);
             }
         });
     }
@@ -87,7 +117,8 @@ public:
         if (m_closed.exchange(true)) {
             return;
         }
-        m_process->closeStdin();
+        // Cancel any blocked writeStdin() without racing handle teardown against the writer thread.
+        m_process->abandonStdin();
         // The whole container ends: lldb-dap and the debuggee it started.
         static_cast<void>(m_process->terminate());
         m_process->abandonOutput();
@@ -157,6 +188,7 @@ struct ClientState {
         std::optional<std::int64_t> requestSequence;
     };
     std::deque<Outgoing> outgoing FROST_GUARDED_BY(queueMutex);
+    std::size_t outgoingBytes FROST_GUARDED_BY(queueMutex) = 0;
     bool writerStop FROST_GUARDED_BY(queueMutex) = false;
 
     std::thread reader;
@@ -173,6 +205,7 @@ struct ClientState {
     std::int64_t send(rpc::Json message,
                       std::optional<std::pair<std::string, IDebugAdapterClient::Completion>> request) {
         std::int64_t seq = 0;
+        bool overflowed = false;
         {
             LockGuard lock(mutex);
             if (closed) {
@@ -180,13 +213,26 @@ struct ClientState {
             }
             seq = nextSeq++;
             message.set("seq", seq);
-            if (request) {
-                pending.emplace(seq, Pending{std::move(request->first), std::move(request->second)});
-            }
+            std::string frame = rpc::encodeFrame(message.dump());
+            const std::size_t frameBytes = frame.size();
             // Queued under `mutex` too, so the frames reach the adapter in seq order.
             LockGuard queue(queueMutex);
-            outgoing.push_back({rpc::encodeFrame(message.dump()), std::string(message.stringAt("command")),
-                                request ? std::optional<std::int64_t>(seq) : std::nullopt});
+            if (writerStop || outgoing.size() >= kMaxOutgoingMessages ||
+                (outgoingBytes + frameBytes > kMaxOutgoingBytes && !outgoing.empty())) {
+                overflowed = true;
+            } else {
+                if (request) {
+                    pending.emplace(seq, Pending{std::move(request->first), std::move(request->second)});
+                }
+                outgoingBytes += frameBytes;
+                outgoing.push_back({std::move(frame), std::string(message.stringAt("command")),
+                                    request ? std::optional<std::int64_t>(seq) : std::nullopt});
+            }
+        }
+        if (overflowed) {
+            log::warn("debug", "DAP: outgoing queue exceeded budget; closing unresponsive adapter transport");
+            transport->close();
+            return 0;
         }
         queueChanged.notify_all();
         return seq;
@@ -205,6 +251,7 @@ struct ClientState {
                 }
                 outgoingMessage = std::move(outgoing.front());
                 outgoing.pop_front();
+                outgoingBytes -= outgoingMessage.frame.size();
             }
             if (handlers.beforeWrite && outgoingMessage.requestSequence) {
                 auto admitted = handlers.beforeWrite(outgoingMessage.command);
@@ -244,6 +291,7 @@ struct ClientState {
             LockGuard lock(queueMutex);
             writerStop = true;
             outgoing.clear();
+            outgoingBytes = 0;
         }
         queueChanged.notify_all();
     }
@@ -387,7 +435,17 @@ public:
         : m_state(std::make_shared<ClientState>(std::move(transport), std::move(handlers), firstSequence)) {
         ClientState* raw = m_state.get();
         m_state->writer = std::thread([raw] { raw->writerLoop(); });
-        m_state->reader = std::thread([raw] { raw->readerLoop(); });
+        try {
+            m_state->reader = std::thread([raw] { raw->readerLoop(); });
+        } catch (...) {
+            m_state->closeRequested.store(true);
+            m_state->transport->close();
+            m_state->stopWriter();
+            if (m_state->writer.joinable()) {
+                m_state->writer.join();
+            }
+            throw;
+        }
     }
 
     ~DapClient() override {

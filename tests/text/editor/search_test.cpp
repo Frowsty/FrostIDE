@@ -159,6 +159,22 @@ TEST(FindCommands, ReplaceAllIsOneUndoStep) {
     EXPECT_FALSE(none.command.changesText());
 }
 
+TEST(SearchPattern, UnmatchedOptionalCaptureGroupExpandsSafely) {
+    const Snapshot text = snapshotOf("alpha");
+    const SearchPattern pattern = compiled(R"((alpha)(beta)?)", {.regex = true});
+    EXPECT_EQ(pattern.replacementFor(text, range(0, 5), "$1-$2-$&"), "alpha--alpha");
+}
+
+TEST(SearchPattern, MultilineRegexConstructsMatchAcrossLineBreaks) {
+    const Snapshot text = snapshotOf("foo\nbar\nbaz");
+    EXPECT_EQ(compiled(R"(foo\s+bar)", {.regex = true}).findNext(text, ByteOffset{0}), range(0, 7));
+    EXPECT_EQ(compiled(R"((?s)foo.bar)", {.regex = true}).findNext(text, ByteOffset{0}), range(0, 7));
+    EXPECT_EQ(compiled(R"(foo[^x]bar)", {.regex = true}).findNext(text, ByteOffset{0}), range(0, 7));
+    EXPECT_EQ(compiled(R"(foo\x0abar)", {.regex = true}).findNext(text, ByteOffset{0}), range(0, 7));
+    EXPECT_EQ(compiled(R"(foo\x{0a}bar)", {.regex = true}).findNext(text, ByteOffset{0}), range(0, 7));
+    EXPECT_EQ(compiled(R"(foo\Wbar)", {.regex = true}).findNext(text, ByteOffset{0}), range(0, 7));
+}
+
 #undef M_A
 #undef M_H
 

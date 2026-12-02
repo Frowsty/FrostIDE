@@ -733,13 +733,15 @@ public:
         {
             std::lock_guard lock(state->mutex);
             const auto it = state->requests.find(seq);
-            if (it != state->requests.end())
+            if (it != state->requests.end()) {
                 request = it->second;
+                state->requests.erase(it);
+                std::erase(state->queue, request);
+            }
         }
         if (request) {
-            state->stop.request_stop();
+            // Cancel only this request without stopping the Mono session worker.
             state->finish(request, fail(ErrorCode::Cancelled, "Mono request cancelled"));
-            state->cv.notify_one();
         }
     }
     void setSupportsCancel(bool) noexcept override {}

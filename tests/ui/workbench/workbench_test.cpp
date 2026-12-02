@@ -1366,6 +1366,24 @@ TEST_F(WorkbenchTest, RenameAndDeletePathRebindTabsDirtyDocumentsAndRecentFiles)
     EXPECT_EQ(app.workbench->bookmarks().front().path, "/proj/source/util.cpp");
 }
 
+TEST_F(WorkbenchTest, DeletePathAbortsBeforeDiskRemovalWhenTabCloseIsVetoed) {
+    Ide& app = ide();
+    openProject(app);
+    ASSERT_TRUE(app.workbench->openFile("/proj/src/main.cpp").has_value());
+    document::FileDocument* doc = app.documents->find("/proj/src/main.cpp");
+    ASSERT_NE(doc, nullptr);
+    edit(*doc, 0, 0, "// unsaved edit\n");
+    ASSERT_TRUE(doc->dirty());
+    ASSERT_NE(app.rig.editors.last, nullptr);
+    app.rig.editors.last->allowClose = false;
+    auto deleted = app.workbench->deletePath("/proj/src/main.cpp");
+    ASSERT_FALSE(deleted.has_value());
+    EXPECT_EQ(deleted.error().code(), ErrorCode::Cancelled);
+    EXPECT_TRUE(memFs.exists("/proj/src/main.cpp").value_or(false));
+    EXPECT_EQ(app.window->tabs().count(), 1);
+    app.rig.editors.last->allowClose = true;
+}
+
 #ifdef _WIN32
 TEST(WorkbenchWindows, CaseVariantsOpenOneDocument) {
     frost::test::ScratchDir scratch("workbench-case");

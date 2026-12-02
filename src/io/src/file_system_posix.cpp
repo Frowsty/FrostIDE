@@ -243,16 +243,27 @@ int writeAllAt(int fd, std::string_view data, off_t offset) noexcept {
  */
 Result<void> rewriteInPlace(const std::string& target, std::string_view data, const struct stat& info,
                             std::string_view path) {
-    const UniqueFd fd(::open(target.c_str(), O_WRONLY | O_CLOEXEC | O_NOCTTY));
+    const UniqueFd fd(::open(target.c_str(), O_WRONLY | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW));
     if (!fd.valid()) {
+        if (errno == ELOOP) {
+            return fail(ErrorCode::Busy,
+                        std::format("safeWrite '{}': target became a symbolic link while saving", path));
+        }
         return std::unexpected(errnoError(errno, "safeWrite: open the hard-linked file", path));
     }
+    struct stat opened{};
+    if (::fstat(fd.get(), &opened) != 0) {
+        return std::unexpected(errnoError(errno, "safeWrite: verify the hard-linked file", path));
+    }
+    if (!S_ISREG(opened.st_mode) || opened.st_dev != info.st_dev || opened.st_ino != info.st_ino) {
+        return fail(ErrorCode::Busy, std::format("safeWrite '{}': the file changed while saving", path));
+    }
     const auto newSize = static_cast<off_t>(data.size());
-    if (newSize > info.st_size) {
+    if (newSize > opened.st_size) {
         const int error = ::posix_fallocate(fd.get(), 0, newSize);
         // EOPNOTSUPP and EINVAL: the file system cannot reserve space; the write below allocates.
         if (error != 0 && error != EOPNOTSUPP && error != EINVAL) {
-            static_cast<void>(::ftruncate(fd.get(), info.st_size));
+            static_cast<void>(::ftruncate(fd.get(), opened.st_size));
             return std::unexpected(errnoError(error, "safeWrite: reserve space for", path));
         }
     }
@@ -500,17 +511,26 @@ public:
             result.target = resolved;
             std::free(resolved); // NOLINT(cppcoreguidelines-no-malloc): realpath allocates with malloc.
         }
+        UniqueFd targetFd(::open(result.target.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK));
+        if (!targetFd.valid()) {
+            const int openError = errno;
+            if (openError == ELOOP) {
+                return fail(ErrorCode::Busy,
+                            std::format("safeWrite '{}': target became a symbolic link while saving", path));
+            }
+            if (openError == ENOENT) {
+                // A new file (a missing parent directory fails in writeFileAtomic with NotFound).
+                if (auto written = writeFileAtomic(result.target, data); !written) {
+                    return std::unexpected(std::move(written.error()));
+                }
+                result.method = SafeWriteMethod::Created;
+                return result;
+            }
+            return std::unexpected(errnoError(openError, "safeWrite", path));
+        }
         struct stat info{};
-        if (::stat(result.target.c_str(), &info) != 0) {
-            if (errno != ENOENT) {
-                return std::unexpected(errnoError(errno, "safeWrite", path));
-            }
-            // A new file (a missing parent directory fails in writeFileAtomic with NotFound).
-            if (auto written = writeFileAtomic(result.target, data); !written) {
-                return std::unexpected(std::move(written.error()));
-            }
-            result.method = SafeWriteMethod::Created;
-            return result;
+        if (::fstat(targetFd.get(), &info) != 0) {
+            return std::unexpected(errnoError(errno, "safeWrite", path));
         }
         if (S_ISDIR(info.st_mode)) {
             return std::unexpected(detail::isADirectoryError("safeWrite", path));
@@ -525,22 +545,32 @@ public:
                 return fail(ErrorCode::PermissionDenied,
                             std::format("safeWrite '{}': the file is read-only and was left unchanged", path));
             }
-            // The owner may add its write bit; anyone else relies on the directory (rename) below.
-            madeWritable = info.st_uid == ::geteuid() && ::chmod(result.target.c_str(), mode | S_IWUSR) == 0;
+            // The owner may add its write bit on the pinned descriptor; anyone else relies on the directory (rename).
+            madeWritable = info.st_uid == ::geteuid() && ::fchmod(targetFd.get(), mode | S_IWUSR) == 0;
         }
         const bool linked = info.st_nlink > 1;
         auto written = linked ? rewriteInPlace(result.target, data, info, path) : writeFileAtomic(result.target, data);
         if (!written) {
             if (madeWritable) {
-                static_cast<void>(::chmod(result.target.c_str(), mode)); // Best effort: as it was.
+                static_cast<void>(::fchmod(targetFd.get(), mode)); // Best effort: as it was.
             }
             return std::unexpected(std::move(written.error()));
         }
         if (options.overwriteReadOnly) {
             // The saved file stays writable for its (possibly new) owner, this process.
-            struct stat now{};
-            if (::stat(result.target.c_str(), &now) == 0 && now.st_uid == ::geteuid() && (now.st_mode & S_IWUSR) == 0) {
-                static_cast<void>(::chmod(result.target.c_str(), (now.st_mode & 07777) | S_IWUSR));
+            if (linked) {
+                struct stat now{};
+                if (::fstat(targetFd.get(), &now) == 0 && now.st_uid == ::geteuid() && (now.st_mode & S_IWUSR) == 0) {
+                    static_cast<void>(::fchmod(targetFd.get(), (now.st_mode & 07777) | S_IWUSR));
+                }
+            } else {
+                const UniqueFd replacedFd(
+                    ::open(result.target.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK));
+                struct stat now{};
+                if (replacedFd.valid() && ::fstat(replacedFd.get(), &now) == 0 && S_ISREG(now.st_mode) &&
+                    now.st_uid == ::geteuid() && (now.st_mode & S_IWUSR) == 0) {
+                    static_cast<void>(::fchmod(replacedFd.get(), (now.st_mode & 07777) | S_IWUSR));
+                }
             }
         }
         result.method = linked ? SafeWriteMethod::InPlace : SafeWriteMethod::Replaced;

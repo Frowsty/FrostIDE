@@ -15,6 +15,7 @@
 #include "cmake_kit_dialog.hpp"
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QJsonDocument>
@@ -56,17 +57,19 @@ private:
 } // namespace
 void Workbench::showDependencies() {
     QPointer<Workbench> alive(this);
-    QWidget* parent = activeTopWindow();
+    QPointer<QWidget> parent(activeTopWindow());
     if (!parent || !m_build || !m_buildService || m_projectRoot.empty())
         return;
     const auto root = m_projectRoot;
     const auto solution = m_solution;
     if (m_buildService->state() != build::BuildState::Idle || anyDebugSessionActive() ||
         (m_cmake && m_cmake->service().state() != build::BuildState::Idle)) {
-        QMessageBox::warning(parent, tr("Dependencies"), tr("Wait for builds, configuration and debugging to finish."));
+        QMessageBox::warning(parent.data(), tr("Dependencies"),
+                             tr("Wait for builds, configuration and debugging to finish."));
         return;
     }
-    QDialog dialog(parent);
+    QDialog dialog;
+    connect(parent.data(), &QObject::destroyed, &dialog, &QDialog::reject);
     dialog.setObjectName(QStringLiteral("dependencyManagerDialog"));
     dialog.setWindowTitle(tr("Install or Restore Dependencies"));
     auto* layout = new QFormLayout(&dialog);
@@ -111,6 +114,8 @@ void Workbench::showDependencies() {
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     const auto defaults = [&] {
+        if (!alive)
+            return;
         const auto snapshot = m_services.settings.snapshot();
         const int index = manager->currentIndex();
         auto tool = index == 0 ? snapshot->get(settings::key::toolsVcpkgPath)
@@ -134,7 +139,7 @@ void Workbench::showDependencies() {
         executable->setText(q(tool));
         input->setText(
             q(io::joinPath(root, index == 0 ? "vcpkg.json" : (index == 1 ? "conanfile.txt" : "packages.config"))
-                  .value()));
+                  .value_or(std::string{})));
         output->setText(index == 0 ? ".frost/dependencies/vcpkg"
                                    : (index == 1 ? ".frost/dependencies/conan" : "packages"));
         triplet->setEnabled(index == 0);
@@ -147,6 +152,7 @@ void Workbench::showDependencies() {
     defaults();
     if (dialog.exec() != QDialog::Accepted || !alive || root != m_projectRoot || m_shutDown)
         return;
+    const QString selectedNativeProject = native->currentData().toString();
     build::DependencyRequest request{.manager = static_cast<build::DependencyManager>(manager->currentIndex()),
                                      .root = root,
                                      .executable = executable->text().toStdString(),
@@ -157,7 +163,9 @@ void Workbench::showDependencies() {
                                      .hostProfile = host->text().toStdString(),
                                      .buildProfile = build->text().toStdString()};
     auto plan = build::planDependencies(m_services.fs, request);
-    const auto fail = [&](std::string_view message) { QMessageBox::warning(parent, tr("Dependencies"), q(message)); };
+    const auto fail = [&](std::string_view message) {
+        QMessageBox::warning(parent.data(), tr("Dependencies"), q(message));
+    };
     if (!plan) {
         fail(plan.error().message());
         return;
@@ -167,7 +175,9 @@ void Workbench::showDependencies() {
         if (!m_services.trust.isTrusted(folder))
             untrusted.push_back(q(folder));
     if (!untrusted.empty()) {
-        ui::TrustDialog trust(*m_build, untrusted, parent, ui::TrustPurpose::Build);
+        ui::TrustDialog trust(*m_build, untrusted, nullptr, ui::TrustPurpose::Build);
+        if (parent)
+            connect(parent.data(), &QObject::destroyed, &trust, &QDialog::reject);
         if (trust.exec() != QDialog::Accepted || !alive)
             return;
     }
@@ -177,7 +187,7 @@ void Workbench::showDependencies() {
         command += "\n  " + q(rpc::Json(argument).dump());
     for (const auto& [name, value] : plan->process.environment)
         command += "\n" + q(name) + (value ? "=" + q(*value) : tr(" (unset)"));
-    if (QMessageBox::question(parent, tr("Run Dependency Manager"),
+    if (QMessageBox::question(parent.data(), tr("Run Dependency Manager"),
                               tr("Execute this command and allow its package recipes to write to the shown "
                                  "output/cache directories?\n\n") +
                                   command,
@@ -197,13 +207,24 @@ void Workbench::showDependencies() {
     }
     std::optional<Result<io::ProcessResult>> result;
     std::stop_source stop;
-    DependencyProgress progress(parent, stop);
+    DependencyProgress progress(nullptr, stop);
+    if (parent)
+        connect(parent.data(), &QObject::destroyed, &progress, &QDialog::reject);
+    QPointer<DependencyProgress> progressGuard(&progress);
     auto* fs = &m_services.fs;
     auto* launcher = &m_services.launcher;
     auto* trust = &m_services.trust;
-    std::thread worker([&, fs, launcher, trust, consent = *consent] {
+    std::thread worker([&, fs, launcher, trust, progressGuard, consent = *consent] {
         result = build::installDependencies(*fs, *launcher, *trust, consent, stop.get_token());
-        QMetaObject::invokeMethod(&progress, &QDialog::accept, Qt::QueuedConnection);
+        if (QCoreApplication* app = QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                app,
+                [progressGuard] {
+                    if (progressGuard)
+                        progressGuard->accept();
+                },
+                Qt::QueuedConnection);
+        }
     });
     progress.exec();
     if (progress.result() != QDialog::Accepted)
@@ -224,7 +245,9 @@ void Workbench::showDependencies() {
     if (!alive || root != m_projectRoot || solution != m_solution || m_shutDown)
         return;
     QMessageBox finished(QMessageBox::Information, tr("Dependencies"), tr("Dependency manager exited successfully."),
-                         QMessageBox::Ok, parent);
+                         QMessageBox::Ok);
+    if (parent)
+        connect(parent.data(), &QObject::destroyed, &finished, &QDialog::reject);
     finished.setDetailedText(q((**result).stdoutBytes + (**result).stderrBytes));
     finished.exec();
     if (!alive || root != m_projectRoot || solution != m_solution || m_shutDown)
@@ -233,11 +256,11 @@ void Workbench::showDependencies() {
         fail(current.error().message());
         return;
     }
-    if (request.manager == build::DependencyManager::Vcpkg && !native->currentData().toString().isEmpty()) {
+    if (request.manager == build::DependencyManager::Vcpkg && !selectedNativeProject.isEmpty()) {
         project::ProjectEdit edit;
         edit.kind = project::ProjectEditKind::SetProperties;
         edit.earlyProperties = true;
-        edit.definition = native->currentData().toString().toStdString();
+        edit.definition = selectedNativeProject.toStdString();
         const auto active = m_build->activeConfigurationIndex();
         for (const auto& item : solution->projects())
             if (item.path == edit.definition && active && *active < item.configurationMap.size() &&
@@ -265,6 +288,12 @@ void Workbench::showDependencies() {
                  "imports manually.");
             return;
         }
+        const auto vcpkgProps = io::joinPath(vcpkgRoot, "scripts/buildsystems/msbuild/vcpkg.props");
+        const auto vcpkgTargets = io::joinPath(vcpkgRoot, "scripts/buildsystems/msbuild/vcpkg.targets");
+        if (!vcpkgProps || !vcpkgTargets) {
+            fail("Could not construct vcpkg MSBuild import paths.");
+            return;
+        }
         edit.propertyUpdates = {
             {"Prop.VcpkgEnabled", "true"},
             {"Prop.VcpkgEnableManifest", "true"},
@@ -274,11 +303,9 @@ void Workbench::showDependencies() {
             {"Prop.VcpkgTriplet", request.triplet},
             {"Prop.VcpkgManifestRoot",
              asDirectory(std::string(io::parentPath(plan->physicalInputs.at(plan->request.input))))},
-            {"Prop.ForceImportAfterCppProps",
-             io::joinPath(vcpkgRoot, "scripts/buildsystems/msbuild/vcpkg.props").value()},
-            {"Prop.ForceImportAfterCppTargets",
-             io::joinPath(vcpkgRoot, "scripts/buildsystems/msbuild/vcpkg.targets").value()}};
-        if (QMessageBox::question(parent, tr("Apply Native vcpkg"),
+            {"Prop.ForceImportAfterCppProps", *vcpkgProps},
+            {"Prop.ForceImportAfterCppTargets", *vcpkgTargets}};
+        if (QMessageBox::question(parent.data(), tr("Apply Native vcpkg"),
                                   tr("Set vcpkg properties and early import hooks for %1 (%2|%3)? Automatic manifest "
                                      "install remains disabled.")
                                       .arg(q(edit.definition), q(edit.configuration), q(edit.platform)),
@@ -296,7 +323,12 @@ void Workbench::showDependencies() {
     if (request.manager == build::DependencyManager::NativeNuget || !m_cmake)
         return;
     const auto profile = build::dependencyCmakeProfile(*plan);
-    auto path = io::joinPath(root, "CMakeUserPresets.json").value();
+    const auto pathResult = io::joinPath(root, "CMakeUserPresets.json");
+    if (!pathResult) {
+        fail(pathResult.error().message());
+        return;
+    }
+    auto path = *pathResult;
     auto before = m_services.fs.readFile(path);
     if (!before && before.error().code() != ErrorCode::NotFound) {
         fail(before.error().message());
@@ -334,7 +366,7 @@ void Workbench::showDependencies() {
              "toolchain selection.");
         return;
     }
-    if (QMessageBox::question(parent, tr("Add Dependency CMake Preset"),
+    if (QMessageBox::question(parent.data(), tr("Add Dependency CMake Preset"),
                               tr("Add %1 to CMakeUserPresets.json using toolchain %2? Configure it through the "
                                  "ordinary CMake profile selector.")
                                   .arg(q(profile.name), q(toolchain)),

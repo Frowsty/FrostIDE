@@ -386,14 +386,22 @@ try {
     # banned-construct probes. Vendored tree-sitter and libvterm sources stay as pinned (ADR 0023, 0051).
     Write-Host '=== format'
     $clangFormat = Join-Path $env:FROST_LLVM_ROOT 'bin\clang-format.exe'
-    $sources = @(git ls-files '*.cpp' '*.hpp' '*.h' '*.c' '*.hpp.in' |
+    $sources = @(git ls-files '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hh' '*.hpp' '*.hxx' '*.inl' '*.ipp' '*.hpp.in' |
         Where-Object { $_ -notlike 'tests/toolchain_probe/banned/*' -and $_ -notlike 'tests/*/fixtures/*' -and
             $_ -notlike 'third_party/tree-sitter/*' -and $_ -notlike 'third_party/grammars/*' -and
             $_ -notlike 'third_party/libvterm/*' })
     $unformatted = New-Object System.Collections.Generic.List[string]
-    foreach ($source in $sources) {
-        $null = & $clangFormat --dry-run --Werror $source 2>&1
-        if ($LASTEXITCODE -ne 0) { $unformatted.Add($source) }
+    $formatBatchSize = 64
+    for ($offset = 0; $offset -lt $sources.Count; $offset += $formatBatchSize) {
+        $end = [Math]::Min($offset + $formatBatchSize, $sources.Count) - 1
+        $batch = @($sources[$offset..$end])
+        $null = & $clangFormat --dry-run --Werror @batch 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            foreach ($source in $batch) {
+                $null = & $clangFormat --dry-run --Werror $source 2>&1
+                if ($LASTEXITCODE -ne 0) { $unformatted.Add($source) }
+            }
+        }
     }
     # An empty list (git failing) must fail, not pass vacuously.
     if ($sources.Count -eq 0) { $checks.Add('format FAILED (no files listed)'); $failed = $true }

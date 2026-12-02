@@ -248,6 +248,18 @@ void readTarget(const JsonNode& json, const std::string& sourceDir, const std::s
             }
             if (const JsonNode* standard = group.find("languageStandard")) {
                 compile.languageStandard = standard->stringAt("standard");
+                if (const JsonNode* ext = standard->find("extensions"); ext != nullptr && ext->isBool()) {
+                    compile.languageExtensions = ext->boolean;
+                }
+            }
+            if (const JsonNode* ext = group.find("languageExtensions"); ext != nullptr && ext->isBool()) {
+                compile.languageExtensions = ext->boolean;
+            }
+            if (const JsonNode* sysroot = group.find("sysroot")) {
+                const std::string sysrootPath = sysroot->stringAt("path");
+                if (!sysrootPath.empty()) {
+                    compile.sysroot = resolvePath(sourceDir, sysrootPath);
+                }
             }
             target.compileGroups.push_back(std::move(compile));
         }
@@ -542,6 +554,18 @@ Result<std::optional<CMakeProject>> readCMakeFileApiReply(io::IFileSystem& fs, s
                             path.empty() ? std::string() : resolvePath(project.buildDirectory, path);
                         toolchain.compilerId = compiler->stringAt("id");
                         toolchain.compilerVersion = compiler->stringAt("version");
+                        toolchain.target = compiler->stringAt("target");
+                        if (const JsonNode* implicit = compiler->find("implicit")) {
+                            if (const JsonNode* dirs = implicit->find("includeDirectories");
+                                dirs != nullptr && dirs->isArray()) {
+                                for (const JsonNode& dir : dirs->items) {
+                                    if (dir.isString() && !dir.text.empty()) {
+                                        toolchain.implicitIncludeDirectories.push_back(
+                                            resolvePath(project.buildDirectory, dir.text));
+                                    }
+                                }
+                            }
+                        }
                     }
                     project.toolchains.push_back(std::move(toolchain));
                 }

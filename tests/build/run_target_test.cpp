@@ -281,6 +281,28 @@ TEST(RunTarget, TheExternalConsoleGoesThroughTheCmdWrapper) {
     EXPECT_FALSE(runProcessSpec(sampleCommand(), ConsoleMode::ExternalConsole).has_value()) << "needs cmd.exe";
 }
 
+TEST(RunTarget, ExternalConsoleRejectsCmdInjectionMetacharacters) {
+    const std::string cmd = "C:\\Windows\\System32\\cmd.exe";
+    for (const std::string_view badArg :
+         {"--ok & calc.exe", "--ok | whoami", "--ok > out.txt", "--ok < in.txt", "--ok ^& calc", "(calc)", "%COMSPEC%",
+          "!PATH!", "foo\ncalc", "foo\rcalc", R"(--flag "a\" & calc")", R"(--unclosed "quote)"}) {
+        RunCommand command = sampleCommand();
+        command.arguments = std::string(badArg);
+        const auto spec = runProcessSpec(command, ConsoleMode::ExternalConsole, cmd);
+        ASSERT_FALSE(spec.has_value()) << "should reject arguments: " << badArg;
+        EXPECT_EQ(spec.error().code(), ErrorCode::InvalidArgument) << badArg;
+    }
+    for (const std::string_view badExe :
+         {"C:\\dir\\%TEMP%\\App.exe", "C:\\dir&calc\\App.exe", "C:\\dir|calc\\App.exe", "C:\\dir^a\\App.exe",
+          "C:\\dir\\App!1!.exe", "C:\\dir\nApp.exe", "C:\\dir(1)\\App.exe"}) {
+        RunCommand command = sampleCommand();
+        command.executable = std::string(badExe);
+        const auto spec = runProcessSpec(command, ConsoleMode::ExternalConsole, cmd);
+        ASSERT_FALSE(spec.has_value()) << "should reject executable: " << badExe;
+        EXPECT_EQ(spec.error().code(), ErrorCode::InvalidArgument) << badExe;
+    }
+}
+
 TEST(RunTarget, ReadsThePeSubsystem) {
     EXPECT_EQ(peSubsystem(peImage(3)), Subsystem::Console);
     EXPECT_EQ(peSubsystem(peImage(2)), Subsystem::Gui);

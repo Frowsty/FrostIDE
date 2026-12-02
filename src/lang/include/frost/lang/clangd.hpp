@@ -116,9 +116,10 @@ struct ClangdSearch {
 [[nodiscard]] Result<ClangdLocation> findClangd(io::IFileSystem& fs, const ClangdSearch& search);
 
 // Locates the Clang builtin resource directory (lib/clang/<major>) for `clangdPath`, checking
-// the bundled layout beside `clangdPath`, the parent LLVM tree, FROST_LLVM_ROOT, and FROST_SDK.
-// Returns "" when none exists.
+// the bundled layout beside `clangdPath`, the parent LLVM tree, and (for bundled/pinned origins
+// only) FROST_LLVM_ROOT and FROST_SDK. Returns "" when none exists.
 [[nodiscard]] std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath);
+[[nodiscard]] std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath, ClangdOrigin origin);
 
 // Default --query-driver glob list for trusted workspaces with a compilation database, enabling
 // system include extraction for GCC, MinGW, MSYS2, Clang++, and cross-compilers without probing
@@ -192,8 +193,9 @@ struct ClangdProgress {
 };
 
 struct ClangdServiceOptions {
-    std::string clangdPath;            // Absolute (findClangd).
-    std::string workspaceRoot;         // Absolute: the solution or CMake root (working directory and rootUri).
+    std::string clangdPath;                   // Absolute (findClangd).
+    std::optional<ClangdOrigin> clangdOrigin; // Origin from findClangd; Setting/Path skip SDK resource-dir fallback.
+    std::string workspaceRoot;                // Absolute: the solution or CMake root (working directory and rootUri).
     bool requireFrostPlatform = false; // Bundled engine must advertise its actual pinned feature-module protocol.
     ClangdLaunchOptions launch;
     std::shared_ptr<ICompileCommandsProvider> compileCommands; // May be null: clangd's fallback flags.

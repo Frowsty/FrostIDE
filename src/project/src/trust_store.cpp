@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <optional>
 
 #ifdef _WIN32
 #include "frost/io/utf.hpp"
@@ -68,6 +69,40 @@ Result<std::string> environmentPath(const char* name) {
     return io::normalizePath(value);
 }
 #endif
+
+// Resolves `normalized` (or its deepest existing ancestor plus remaining relative segments)
+// through OS symlinks, junctions, subst drives and short names so a link inside a trusted parent
+// cannot inherit trust for an untrusted target. Fails closed on OS resolution errors; preserves
+// lexical comparison only when the filesystem double does not implement physicalPath (Unsupported).
+std::optional<std::string> resolvePhysicalTrustPath(io::IFileSystem& fs, const std::string& normalized) {
+    std::vector<std::string> tail;
+    std::string current = normalized;
+    for (;;) {
+        auto resolved = fs.physicalPath(current);
+        if (resolved) {
+            std::string physical = std::move(*resolved);
+            std::ranges::reverse(tail);
+            for (const std::string& segment : tail) {
+                auto joined = io::joinPath(physical, segment);
+                if (!joined)
+                    return std::nullopt;
+                physical = std::move(*joined);
+            }
+            return physical;
+        }
+        const ErrorCode code = resolved.error().code();
+        if (code == ErrorCode::Unsupported)
+            return normalized;
+        if (code != ErrorCode::NotFound)
+            return std::nullopt;
+        const std::string_view parent = io::parentPath(current);
+        const std::string_view name = io::fileName(current);
+        if (parent.empty() || parent == current || name.empty())
+            return normalized;
+        tail.emplace_back(name);
+        current = std::string(parent);
+    }
+}
 
 } // namespace
 
@@ -183,12 +218,16 @@ bool TrustStore::isTrusted(std::string_view path) const { return snapshot(path).
 
 TrustSnapshot TrustStore::snapshot(std::string_view path) const {
     auto normalized = normalizeTrustPath(path);
+    std::optional<std::string> physicalQueried;
+    if (normalized)
+        physicalQueried = resolvePhysicalTrustPath(m_fs, *normalized);
     LockGuard lock(m_mutex);
-    if (!normalized)
+    if (!physicalQueried)
         return {.trusted = false, .revision = m_revision};
     for (const auto* list : {&m_roots, &m_sessionRoots}) {
         for (const std::string& root : *list) {
-            if (detail::isSameOrUnder(*normalized, root)) {
+            const auto physicalRoot = resolvePhysicalTrustPath(m_fs, root);
+            if (physicalRoot && detail::isSameOrUnder(*physicalQueried, *physicalRoot)) {
                 return {.trusted = true, .revision = m_revision};
             }
         }

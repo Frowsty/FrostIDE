@@ -170,6 +170,8 @@ struct MsBuildProviderOptions {
     std::shared_ptr<StreamedProjectContexts> streamedProjects;
     // Internal consumer receives the first usable partial database after it is written.
     std::function<void(const CompileCommandsLocation&)> onFirstDatabase;
+    // Optional consumer notified when evaluateAll() finishes writing the complete database.
+    std::function<void(const CompileCommandsLocation&)> onFinalDatabase;
     // The static synthesizer for projects whose evaluation fails, and its MSVC lookup.
     SynthesisOptions fallback;
     std::function<Result<MsvcEnvironment>()> msvc;

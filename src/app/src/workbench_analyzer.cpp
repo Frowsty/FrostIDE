@@ -19,10 +19,14 @@
 #include <QPointer>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
+#include <thread>
+#include <unordered_set>
 namespace frost::app {
 namespace {
 using Images = std::map<std::string, std::string>;
+constexpr std::uint64_t kMaxAnalyzerOverlayBytes = 8ULL * 1024ULL * 1024ULL;
 QString qs(std::string_view text) { return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())); }
 
 struct AnalyzerSettings {
@@ -117,14 +121,69 @@ std::vector<build::BuildDiagnostic> toProblems(io::IFileSystem& fs, const lang::
     return rows;
 }
 
-sched::Task<void> nativeTask(io::IFileSystem* fs, io::IProcessLauncher* launcher, project::TrustStore* trust,
-                             std::uint64_t revision, lang::AnalyzerRequest request,
-                             std::shared_ptr<sched::ResourceGovernor> governor,
-                             std::function<void(Result<lang::AnalyzerReport>)> done) {
-    TrustedProjectLauncher admitted(*launcher, *trust, request.projectRoot, revision, request.stop);
-    request.governor = governor.get();
-    done(lang::runFrostAnalyzer(admitted, *fs, request));
-    co_return;
+// Runs blocking frost-analyzer subprocess waits on dedicated background threads owned by Workbench,
+// never on the coroutine ThreadPool (which serves LSP JSON-RPC I/O and editor insights).
+class AnalyzerWorkerOwner final : public QObject {
+public:
+    explicit AnalyzerWorkerOwner(QObject* parent) : QObject(parent) {
+        setObjectName(QStringLiteral("_frostAnalyzerWorkerOwner"));
+    }
+    ~AnalyzerWorkerOwner() override {
+        for (auto& entry : m_workers) {
+            if (entry.thread.joinable())
+                entry.thread.join();
+        }
+    }
+    void spawn(std::function<void()> work) {
+        std::erase_if(m_workers, [](const Entry& entry) { return entry.done->load(std::memory_order_acquire); });
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        m_workers.push_back(Entry{done, std::jthread([done, work = std::move(work)] {
+                                      struct MarkDone {
+                                          std::shared_ptr<std::atomic<bool>> flag;
+                                          ~MarkDone() { flag->store(true, std::memory_order_release); }
+                                      } guard{done};
+                                      work();
+                                  })});
+    }
+
+private:
+    struct Entry {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::jthread thread;
+    };
+    std::vector<Entry> m_workers;
+};
+
+AnalyzerWorkerOwner& analyzerWorkers(Workbench& workbench) {
+    if (auto* existing = static_cast<AnalyzerWorkerOwner*>(
+            workbench.findChild<QObject*>(QStringLiteral("_frostAnalyzerWorkerOwner"), Qt::FindDirectChildrenOnly)))
+        return *existing;
+    return *new AnalyzerWorkerOwner(&workbench);
+}
+
+Images captureDirtyAnalyzerOverlays(const document::SaveManager& documents, std::string_view projectRoot,
+                                    std::vector<lang::CppRenameOverlay>* overlays) {
+    Images images;
+    std::unordered_set<std::string> seenKeys;
+    std::uint64_t totalBytes = 0;
+    for (const auto& document : documents.documents()) {
+        const std::string& docPath = document->path();
+        if (docPath.empty() || !document->dirty() || !isCFamilySource(docPath) || !isPathWithin(projectRoot, docPath))
+            continue;
+        const text::Snapshot snapshot = document->document().text();
+        const std::uint64_t bytes = snapshot.size().value();
+        if (bytes > kMaxAnalyzerOverlayBytes || totalBytes + bytes > kMaxAnalyzerOverlayBytes)
+            continue;
+        const std::string key = lang::documentKey(docPath);
+        if (!seenKeys.insert(key).second)
+            continue;
+        std::string content = snapshot.text();
+        totalBytes += bytes;
+        images.emplace(key, content);
+        if (overlays != nullptr)
+            overlays->push_back(lang::CppRenameOverlay{docPath, std::move(content)});
+    }
+    return images;
 }
 } // namespace
 void Workbench::scheduleCppAnalyzer(std::string path, bool saved) {
@@ -215,18 +274,16 @@ void Workbench::inspectNativeCppAsync(std::string_view scopePath, bool automatic
                 if (!isHeader(QFileInfo(qs(docPath)).suffix().toLower()))
                     openUnits.push_back(docPath);
             }
-            if (openUnits.empty())
+            if (openUnits.empty()) {
+                if (m_problems)
+                    m_problems->model()->setProblems(ui::DiagnosticSource::Inspection, {});
                 return;
+            }
             request.scope.kind = lang::InspectionScopeKind::File;
             request.scope.paths = std::move(openUnits);
         }
     }
-    Images images;
-    for (const auto& document : m_documents->documents())
-        if (!document->path().empty()) {
-            images.emplace(lang::documentKey(document->path()), document->document().text().text());
-            request.overlays.emplace_back(document->path(), document->document().text().text());
-        }
+    Images images = captureDirtyAnalyzerOverlays(*m_documents, m_projectRoot, &request.overlays);
     if (!m_resourceGovernor)
         m_resourceGovernor = std::make_shared<sched::ResourceGovernor>();
     const bool buildActive = (m_buildService && m_buildService->state() == build::BuildState::Running) ||
@@ -245,10 +302,11 @@ void Workbench::inspectNativeCppAsync(std::string_view scopePath, bool automatic
     QPointer<Workbench> self(this);
     auto publish = [self, generation, ticket, root, server, revision, images = std::move(images), settings, automatic,
                     databasePath = database->file](Result<lang::AnalyzerReport> result) mutable {
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, generation, ticket, root, server, revision, images = std::move(images), settings, automatic,
              databasePath, result = std::move(result)]() mutable {
                 if (!self || self->m_shutDown || self->m_cppInspectionGeneration != generation ||
@@ -263,10 +321,7 @@ void Workbench::inspectNativeCppAsync(std::string_view scopePath, bool automatic
                 const auto database = self->m_clangd->compileCommands();
                 if (!database || database->file != databasePath)
                     return;
-                Images current;
-                for (const auto& document : self->m_documents->documents())
-                    if (!document->path().empty())
-                        current.emplace(lang::documentKey(document->path()), document->document().text().text());
+                const Images current = captureDirtyAnalyzerOverlays(*self->m_documents, root, nullptr);
                 if (current != images)
                     return;
                 if (!result) {
@@ -289,10 +344,7 @@ void Workbench::inspectNativeCppAsync(std::string_view scopePath, bool automatic
                     const auto database = self->m_clangd->compileCommands();
                     if (!database || database->file != databasePath)
                         return fail(ErrorCode::Busy, "Analyzer compilation database changed");
-                    Images current;
-                    for (const auto& document : self->m_documents->documents())
-                        if (!document->path().empty())
-                            current.emplace(lang::documentKey(document->path()), document->document().text().text());
+                    const Images current = captureDirtyAnalyzerOverlays(*self->m_documents, root, nullptr);
                     if (current != images)
                         return fail(ErrorCode::Busy, "Analyzer editor snapshots changed");
                     return lang::validateAnalyzerInputs(self->m_services.fs, *retained);
@@ -316,9 +368,15 @@ void Workbench::inspectNativeCppAsync(std::string_view scopePath, bool automatic
             },
             Qt::QueuedConnection);
     };
-    m_pool
-        ->spawn(sched::Lane::Background, nativeTask(&m_services.fs, &m_services.launcher, &m_services.trust, revision,
-                                                    std::move(request), m_resourceGovernor, std::move(publish)))
-        .detach();
+    auto* fs = &m_services.fs;
+    auto* launcher = &m_services.launcher;
+    auto* trust = &m_services.trust;
+    auto governor = m_resourceGovernor;
+    analyzerWorkers(*this).spawn([fs, launcher, trust, revision, request = std::move(request),
+                                  governor = std::move(governor), publish = std::move(publish)]() mutable {
+        TrustedProjectLauncher admitted(*launcher, *trust, request.projectRoot, revision, request.stop);
+        request.governor = governor.get();
+        publish(lang::runFrostAnalyzer(admitted, *fs, request));
+    });
 }
 } // namespace frost::app

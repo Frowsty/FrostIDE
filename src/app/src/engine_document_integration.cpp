@@ -8,6 +8,7 @@
 
 #include "engine_integration_internal.hpp"
 #include "language_bridge.hpp"
+#include <QCoreApplication>
 #include <QDir>
 #include <QMetaObject>
 
@@ -209,10 +210,11 @@ Result<void> EngineIntegration::requestDocumentTool(const std::string& method) {
         const auto portable = QDir::fromNativeSeparators(relative).toUtf8().toStdString();
         if (!portable.starts_with("Assets/") || portable.find("../") != portable.npos)
             return;
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, root, epoch, sessionEpoch, revision, path, key, physical = *physical, portable, source, serial,
              method] {
                 if (!self)

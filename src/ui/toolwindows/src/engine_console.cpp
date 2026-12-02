@@ -40,6 +40,22 @@ QString qs(const std::string& text) { return QString::fromUtf8(text.data(), stat
 bool sameEntry(const EngineLogEntry& a, const EngineLogEntry& b) {
     return a.level == b.level && a.logger == b.logger && a.message == b.message && a.locations == b.locations;
 }
+
+class EngineConsoleFilterState final : public QObject {
+public:
+    explicit EngineConsoleFilterState(QObject* parent) : QObject(parent) {
+        setObjectName(QStringLiteral("_frostEngineConsoleFilterState"));
+    }
+    QTreeWidgetItem* lastVisibleItem = nullptr;
+    std::size_t lastVisibleIndex = 0;
+};
+
+EngineConsoleFilterState& filterState(EngineConsole& console) {
+    if (auto* existing = static_cast<EngineConsoleFilterState*>(
+            console.findChild<QObject*>(QStringLiteral("_frostEngineConsoleFilterState"), Qt::FindDirectChildrenOnly)))
+        return *existing;
+    return *new EngineConsoleFilterState(&console);
+}
 } // namespace
 
 EngineConsole::EngineConsole(QWidget* parent, std::size_t maxEntries, std::size_t maxBytes)
@@ -160,7 +176,28 @@ bool EngineConsole::append(EngineLogEntry entry) {
         updateDroppedText();
         return false;
     }
+    auto& state = filterState(*this);
     while (!m_records.empty() && (m_records.size() >= m_maxEntries || m_bytes > m_maxBytes - bytes)) {
+        const std::size_t evictedRepeats = m_records.front().repeats;
+        const bool evictedWasLast = (m_records.front().item == state.lastVisibleItem);
+        if (evictedRepeats > 1 && m_records.size() > 1 && m_collapse->isChecked() &&
+            sameEntry(m_records[1].entry, m_records.front().entry)) {
+            // Promote the next duplicate in the collapsed run so the remaining count stays visible.
+            m_records[1].repeats = evictedRepeats - 1;
+            m_records[1].item->setHidden(false);
+            updateRow(m_records[1]);
+            if (evictedWasLast) {
+                state.lastVisibleItem = m_records[1].item;
+                state.lastVisibleIndex = 0;
+            } else if (state.lastVisibleItem != nullptr && state.lastVisibleIndex > 0) {
+                --state.lastVisibleIndex;
+            }
+        } else if (evictedWasLast) {
+            state.lastVisibleItem = nullptr;
+            state.lastVisibleIndex = 0;
+        } else if (state.lastVisibleItem != nullptr && state.lastVisibleIndex > 0) {
+            --state.lastVisibleIndex;
+        }
         m_bytes -= m_records.front().bytes;
         delete m_records.front().item;
         m_records.pop_front();
@@ -178,7 +215,33 @@ bool EngineConsole::append(EngineLogEntry entry) {
         frame->setData(0, Qt::UserRole + 1, location.line);
         frame->setData(0, Qt::UserRole + 2, location.column);
     }
+    // Filter and collapse the newly appended record incrementally in O(1) instead of rescanning all rows.
+    const QRegularExpression regex(m_search->text(), QRegularExpression::CaseInsensitiveOption);
+    const bool valid = !m_regex->isChecked() || regex.isValid();
+    const QString searchable = record.entry.logger + QStringLiteral(" ") + record.entry.message;
+    const bool matches = valid && static_cast<int>(record.entry.level) >= m_level->currentData().toInt() &&
+                         record.entry.logger.contains(m_logger->text(), Qt::CaseInsensitive) &&
+                         (m_regex->isChecked() ? regex.match(searchable).hasMatch()
+                                               : searchable.contains(m_search->text(), Qt::CaseInsensitive));
+    Record* previous = nullptr;
+    if (state.lastVisibleItem != nullptr && state.lastVisibleIndex < m_records.size() - 1 &&
+        m_records[state.lastVisibleIndex].item == state.lastVisibleItem) {
+        previous = &m_records[state.lastVisibleIndex];
+    }
+    const bool collapsed = matches && previous && m_collapse->isChecked() && sameEntry(previous->entry, record.entry);
+    record.item->setHidden(!matches || collapsed);
     updateRow(record);
+    if (collapsed) {
+        ++previous->repeats;
+        updateRow(*previous);
+    } else if (matches) {
+        state.lastVisibleItem = record.item;
+        state.lastVisibleIndex = m_records.size() - 1;
+    } else {
+        // Non-matching entries break a collapse run, matching updateFilters().
+        state.lastVisibleItem = nullptr;
+        state.lastVisibleIndex = 0;
+    }
     scheduleRefresh();
     updateDroppedText();
     return true;
@@ -188,13 +251,12 @@ void EngineConsole::scheduleRefresh() {
     if (m_refreshQueued)
         return;
     m_refreshQueued = true;
-    // This is a single coalesced display update, never an engine poll. QObject ownership cancels
+    // This is a single coalesced display scroll update, never an engine poll. QObject ownership cancels
     // the queued callback when a project switch destroys the console.
     QMetaObject::invokeMethod(
         this,
         [this] {
             m_refreshQueued = false;
-            updateFilters();
             if (m_autoscroll->isChecked())
                 m_view->scrollToBottom();
         },
@@ -213,8 +275,12 @@ void EngineConsole::updateFilters() {
     const QRegularExpression regex(m_search->text(), QRegularExpression::CaseInsensitiveOption);
     const bool valid = !m_regex->isChecked() || regex.isValid();
     m_search->setToolTip(valid ? QString() : regex.errorString());
+    auto& state = filterState(*this);
+    state.lastVisibleItem = nullptr;
+    state.lastVisibleIndex = 0;
     Record* previous = nullptr;
-    for (auto& record : m_records) {
+    for (std::size_t idx = 0; idx < m_records.size(); ++idx) {
+        auto& record = m_records[idx];
         record.repeats = 1;
         const auto& entry = record.entry;
         const QString searchable = entry.logger + QStringLiteral(" ") + entry.message;
@@ -228,13 +294,18 @@ void EngineConsole::updateFilters() {
         if (collapsed) {
             ++previous->repeats;
             updateRow(*previous);
-        } else {
-            previous = matches ? &record : nullptr;
+        } else if (matches) {
+            previous = &record;
+            state.lastVisibleItem = record.item;
+            state.lastVisibleIndex = idx;
         }
     }
 }
 
 void EngineConsole::clear() {
+    auto& state = filterState(*this);
+    state.lastVisibleItem = nullptr;
+    state.lastVisibleIndex = 0;
     m_records.clear();
     m_view->clear();
     m_bytes = 0;

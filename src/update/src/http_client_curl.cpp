@@ -54,10 +54,13 @@ bool isRedirectStatus(int statusCode) noexcept {
     return statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308;
 }
 
+constexpr std::size_t kMaxResponseHeaderBytes = 256 * 1024;
+
 struct TransferContext {
     const HttpRequest* request = nullptr;
     const HttpStreamSink* sink = nullptr;
     std::vector<HttpHeader> headers{};
+    std::size_t headerBytes = 0;
     std::size_t receivedBytes = 0;
     std::size_t redirectBytes = 0;
     int lastStatusCode = 0;
@@ -74,6 +77,7 @@ size_t headerCallback(char* buffer, size_t size, size_t nitems, void* userdata) 
     const std::string_view line(buffer, total);
     if (line.starts_with("HTTP/")) {
         ctx->headers.clear();
+        ctx->headerBytes = 0;
         const auto firstSpace = line.find(' ');
         if (firstSpace != std::string_view::npos) {
             const auto rest = trimAscii(line.substr(firstSpace + 1));
@@ -84,6 +88,11 @@ size_t headerCallback(char* buffer, size_t size, size_t nitems, void* userdata) 
         }
         return total;
     }
+    if (total > kMaxResponseHeaderBytes - ctx->headerBytes) {
+        ctx->error = Error(ErrorCode::OutOfRange, "HTTP response headers exceeded 256 KiB limit");
+        return 0;
+    }
+    ctx->headerBytes += total;
     const auto colon = line.find(':');
     if (colon != std::string_view::npos && colon > 0) {
         ctx->headers.push_back(HttpHeader{
@@ -172,6 +181,8 @@ private:
         const auto deadline = std::chrono::steady_clock::now() + req.timeout;
         std::string currentUrl = req.url;
         HttpMethod currentMethod = req.method;
+        std::optional<ParsedHttpUrl> initialOrigin;
+        bool crossOriginRedirect = false;
 
         for (unsigned hop = 0;; ++hop) {
             if (req.isCancelled && req.isCancelled())
@@ -186,6 +197,12 @@ private:
             auto parsed = parseAndValidateHttpUrl(currentUrl, req.allowHttpLoopbackForTests);
             if (!parsed)
                 return std::unexpected(parsed.error());
+            if (!initialOrigin) {
+                initialOrigin = *parsed;
+            } else if (parsed->scheme != initialOrigin->scheme || parsed->host != initialOrigin->host ||
+                       parsed->port != initialOrigin->port) {
+                crossOriginRedirect = true;
+            }
 
             CurlEasyHandle curl(curl_easy_init());
             if (!curl)
@@ -196,6 +213,10 @@ private:
             curl_easy_setopt(curl.handle, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(curl.handle, CURLOPT_URL, currentUrl.c_str());
             curl_easy_setopt(curl.handle, CURLOPT_FOLLOWLOCATION, 0L);
+            curl_easy_setopt(curl.handle, CURLOPT_PROXY, "");
+            curl_easy_setopt(curl.handle, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+            curl_easy_setopt(curl.handle, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(curl.handle, CURLOPT_SSL_VERIFYHOST, 2L);
             curl_easy_setopt(curl.handle, CURLOPT_PROTOCOLS_STR,
                              req.allowHttpLoopbackForTests ? "http,https" : "https");
             curl_easy_setopt(curl.handle, CURLOPT_TIMEOUT_MS, timeoutMs);
@@ -209,13 +230,15 @@ private:
                 curl_easy_setopt(curl.handle, CURLOPT_HTTPGET, 1L);
 
             CurlSlist headerList;
-            for (const auto& header : req.headers) {
-                if (header.name.empty() || header.name.find_first_of("\r\n:") != std::string::npos ||
-                    header.value.find_first_of("\r\n") != std::string::npos) {
-                    return fail(ErrorCode::InvalidArgument, "Invalid HTTP request header");
+            if (!crossOriginRedirect) {
+                for (const auto& header : req.headers) {
+                    if (header.name.empty() || header.name.find_first_of("\r\n:") != std::string::npos ||
+                        header.value.find_first_of("\r\n") != std::string::npos) {
+                        return fail(ErrorCode::InvalidArgument, "Invalid HTTP request header");
+                    }
+                    const std::string formatted = header.name + ": " + header.value;
+                    headerList.append(formatted.c_str());
                 }
-                const std::string formatted = header.name + ": " + header.value;
-                headerList.append(formatted.c_str());
             }
             if (headerList.list)
                 curl_easy_setopt(curl.handle, CURLOPT_HTTPHEADER, headerList.list);

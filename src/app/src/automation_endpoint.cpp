@@ -37,6 +37,7 @@
 #include "frost/ui/toolwindows/problems.hpp"
 #include "frost/ui/toolwindows/solution_explorer.hpp"
 
+#include "agent_private.hpp"
 #include <QAbstractProxyModel>
 #include <QCoreApplication>
 #include <QLabel>
@@ -149,11 +150,17 @@ struct AutomationEndpoint::Impl {
         std::string buffer;
         bool authenticated = false;
     };
+    static constexpr std::size_t kMaxClientBufferBytes = 1024U * 1024U;
     std::vector<std::unique_ptr<Client>> clients;
 
     explicit Impl(Workbench& wb) : workbench(wb) {}
 
+    void pruneClosedClients() {
+        std::erase_if(clients, [](const std::unique_ptr<Client>& c) { return !c || c->socket.isNull(); });
+    }
+
     void accept() {
+        pruneClosedClients();
         while (QLocalSocket* socket = server->nextPendingConnection()) {
             auto client = std::make_unique<Client>();
             client->socket = socket;
@@ -161,6 +168,9 @@ struct AutomationEndpoint::Impl {
             clients.push_back(std::move(client));
             QObject::connect(socket, &QLocalSocket::readyRead, socket, [this, raw] { read(*raw); });
             QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QObject::destroyed, server.get(), [this, raw] {
+                std::erase_if(clients, [raw](const std::unique_ptr<Client>& c) { return c.get() == raw; });
+            });
         }
     }
 
@@ -186,6 +196,13 @@ struct AutomationEndpoint::Impl {
         if (client.socket.isNull())
             return;
         const QByteArray bytes = client.socket->readAll();
+        if (static_cast<std::size_t>(bytes.size()) > kMaxClientBufferBytes ||
+            client.buffer.size() > kMaxClientBufferBytes - static_cast<std::size_t>(bytes.size())) {
+            client.buffer.clear();
+            reply(client, Json(), fail(ErrorCode::OutOfRange, "automation request exceeds 1 MiB buffer limit"));
+            client.socket->disconnectFromServer();
+            return;
+        }
         client.buffer.append(bytes.constData(), static_cast<std::size_t>(bytes.size()));
         for (std::size_t end = client.buffer.find('\n'); end != std::string::npos; end = client.buffer.find('\n')) {
             const std::string line = client.buffer.substr(0, end);
@@ -1377,7 +1394,9 @@ Result<std::unique_ptr<AutomationEndpoint>> AutomationEndpoint::start(Workbench&
                           .set("server", impl->serverName)
                           .set("token", impl->token)
                           .set("pid", static_cast<std::int64_t>(QCoreApplication::applicationPid()));
-    if (auto written = io::realFileSystem().writeFileAtomic(connectionFile, file.dump() + "\n"); !written)
+    if (const auto parent = io::parentPath(connectionFile); !parent.empty())
+        (void)io::realFileSystem().createDirectories(parent);
+    if (auto written = writeAgentPrivateFile(connectionFile, file.dump() + "\n"); !written)
         return std::unexpected(written.error());
     return std::unique_ptr<AutomationEndpoint>(new AutomationEndpoint(std::move(impl)));
 }

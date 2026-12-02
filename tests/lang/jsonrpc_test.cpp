@@ -373,4 +373,238 @@ TEST(JsonRpcConnection, CloseFailsPendingRequestsAndClosesTheStream) {
     EXPECT_TRUE(eventually([&] { return client.seen->closedCalls.load() == 1; }));
 }
 
+TEST(JsonRpcConnection, WriteFailureClosesConnectionAndFailsPendingRequests) {
+    class FailingWriteStream final : public frost::lang::IByteStream {
+    public:
+        explicit FailingWriteStream(frost::sched::IScheduler& sch) : scheduler(sch) {}
+        frost::sched::Task<Result<std::size_t>> read(std::span<char>, std::stop_token token) override {
+            while (!token.stop_requested()) {
+                if (!co_await scheduler.sleepFor(5ms, token)) {
+                    break;
+                }
+            }
+            co_return frost::fail(ErrorCode::Cancelled, "stopped");
+        }
+        frost::sched::Task<Result<void>> write(std::string, std::stop_token) override {
+            co_return frost::fail(ErrorCode::IoError, "broken pipe");
+        }
+        void closeWrite() noexcept override { writeClosed.store(true); }
+        frost::sched::IScheduler& scheduler;
+        std::atomic<bool> writeClosed{false};
+    };
+    LangEnv env;
+    auto stream = std::make_unique<FailingWriteStream>(env.pool());
+    FailingWriteStream* rawStream = stream.get();
+    std::atomic<int> closedCalls{0};
+    ConnectionHandlers handlers;
+    handlers.onClosed = [&](const frost::Error&) { ++closedCalls; };
+    JsonRpcConnection connection(std::move(stream), env.pool(), std::move(handlers));
+
+    auto result = env.run(connection.request("test/writeFail", Json::object()));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code(), ErrorCode::IoError);
+    EXPECT_TRUE(connection.closed());
+    EXPECT_TRUE(rawStream->writeClosed.load());
+    EXPECT_TRUE(eventually([&] { return closedCalls.load() == 1; }));
+}
+
+TEST(JsonRpcConnection, CoalescesDidChangeFramesAndBoundsOutgoingQueue) {
+    struct Shared {
+        std::mutex mutex;
+        bool blockWrites = true;
+        std::atomic<int> writesEntered{0};
+        std::vector<std::string> written;
+    };
+    class ControlledStream final : public frost::lang::IByteStream {
+    public:
+        ControlledStream(std::shared_ptr<Shared> s, frost::sched::IScheduler& sch)
+            : shared(std::move(s)), scheduler(sch) {}
+        frost::sched::Task<Result<std::size_t>> read(std::span<char>, std::stop_token token) override {
+            while (!token.stop_requested()) {
+                if (!co_await scheduler.sleepFor(5ms, token)) {
+                    break;
+                }
+            }
+            co_return frost::fail(ErrorCode::Cancelled, "stopped");
+        }
+        frost::sched::Task<Result<void>> write(std::string data, std::stop_token token) override {
+            auto s = shared;
+            ++s->writesEntered;
+            for (;;) {
+                {
+                    std::lock_guard lock(s->mutex);
+                    if (!s->blockWrites) {
+                        s->written.push_back(std::move(data));
+                        co_return Result<void>{};
+                    }
+                }
+                if (!co_await scheduler.sleepFor(2ms, token)) {
+                    co_return frost::fail(ErrorCode::Cancelled, "stopped");
+                }
+            }
+        }
+        void closeWrite() noexcept override {}
+        std::shared_ptr<Shared> shared;
+        frost::sched::IScheduler& scheduler;
+    };
+    LangEnv env;
+    auto shared = std::make_shared<Shared>();
+    JsonRpcConnection connection(std::make_unique<ControlledStream>(shared, env.pool()), env.pool(),
+                                 ConnectionHandlers{});
+
+    // First notification starts writerLoop and suspends inside stream->write.
+    ASSERT_TRUE(connection.notify("custom/kick", Json::object()).has_value());
+    ASSERT_TRUE(eventually([&] { return shared->writesEntered.load() >= 1; }));
+
+    const auto makeInc = [](std::int64_t version, std::string text) {
+        return Json::object()
+            .set("textDocument", Json::object().set("uri", "file:///a.cpp").set("version", version))
+            .set("contentChanges",
+                 Json::array({Json::object()
+                                  .set("range", Json::object()
+                                                    .set("start", Json::object().set("line", 0).set("character", 0))
+                                                    .set("end", Json::object().set("line", 0).set("character", 0)))
+                                  .set("text", std::move(text))}));
+    };
+    const auto makeFull = [](std::int64_t version, std::string text) {
+        return Json::object()
+            .set("textDocument", Json::object().set("uri", "file:///b.cpp").set("version", version))
+            .set("contentChanges", Json::array({Json::object().set("text", std::move(text))}));
+    };
+
+    ASSERT_TRUE(connection.notify("textDocument/didChange", makeInc(2, "a")).has_value());
+    ASSERT_TRUE(connection.notify("textDocument/didChange", makeInc(3, "b")).has_value());
+    ASSERT_TRUE(connection.notify("textDocument/didChange", makeFull(2, "old")).has_value());
+    ASSERT_TRUE(connection.notify("textDocument/didChange", makeFull(3, "newest")).has_value());
+
+    // Unblock writes and verify coalesced output.
+    {
+        std::lock_guard lock(shared->mutex);
+        shared->blockWrites = false;
+    }
+    ASSERT_TRUE(eventually([&] {
+        std::lock_guard lock(shared->mutex);
+        return shared->written.size() == 3U; // kick + 1 coalesced a.cpp + 1 coalesced b.cpp
+    }));
+    {
+        std::lock_guard lock(shared->mutex);
+        ASSERT_EQ(shared->written.size(), 3U);
+        EXPECT_NE(shared->written[1].find("\"version\":3"), std::string::npos);
+        EXPECT_NE(shared->written[1].find("\"text\":\"a\""), std::string::npos);
+        EXPECT_NE(shared->written[1].find("\"text\":\"b\""), std::string::npos);
+        EXPECT_NE(shared->written[2].find("\"version\":3"), std::string::npos);
+        EXPECT_NE(shared->written[2].find("\"text\":\"newest\""), std::string::npos);
+        EXPECT_EQ(shared->written[2].find("\"text\":\"old\""), std::string::npos);
+    }
+
+    // Re-block writes and verify outgoing queue cap fails with Busy instead of OOM.
+    {
+        std::lock_guard lock(shared->mutex);
+        shared->blockWrites = true;
+    }
+    ASSERT_TRUE(connection.notify("custom/kick2", Json::object()).has_value());
+    ASSERT_TRUE(eventually([&] { return shared->writesEntered.load() >= 4; }));
+    bool hitCap = false;
+    for (int i = 0; i < 5000; ++i) {
+        auto sent = connection.notify("custom/flood", Json::object().set("i", i));
+        if (!sent) {
+            EXPECT_EQ(sent.error().code(), ErrorCode::Busy);
+            hitCap = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(hitCap);
+    EXPECT_FALSE(connection.closed());
+    {
+        std::lock_guard lock(shared->mutex);
+        shared->blockWrites = false;
+    }
+    connection.close();
+}
+
+TEST(JsonRpcConnection, DocumentSyncQueueOverflowClosesConnection) {
+    struct Shared {
+        std::mutex mutex;
+        bool blockWrites = true;
+        std::atomic<int> writesEntered{0};
+        std::atomic<bool> writeClosed{false};
+    };
+    class StalledStream final : public frost::lang::IByteStream {
+    public:
+        StalledStream(std::shared_ptr<Shared> s, frost::sched::IScheduler& sch)
+            : shared(std::move(s)), scheduler(sch) {}
+        frost::sched::Task<Result<std::size_t>> read(std::span<char>, std::stop_token token) override {
+            while (!token.stop_requested()) {
+                if (!co_await scheduler.sleepFor(5ms, token)) {
+                    break;
+                }
+            }
+            co_return frost::fail(ErrorCode::Cancelled, "stopped");
+        }
+        frost::sched::Task<Result<void>> write(std::string, std::stop_token token) override {
+            auto s = shared;
+            ++s->writesEntered;
+            for (;;) {
+                {
+                    std::lock_guard lock(s->mutex);
+                    if (!s->blockWrites) {
+                        co_return Result<void>{};
+                    }
+                }
+                if (!co_await scheduler.sleepFor(2ms, token)) {
+                    co_return frost::fail(ErrorCode::Cancelled, "stopped");
+                }
+            }
+        }
+        void closeWrite() noexcept override { shared->writeClosed.store(true); }
+        std::shared_ptr<Shared> shared;
+        frost::sched::IScheduler& scheduler;
+    };
+    LangEnv env;
+    auto shared = std::make_shared<Shared>();
+    std::atomic<int> closedCalls{0};
+    ConnectionHandlers handlers;
+    handlers.onClosed = [&](const frost::Error&) { ++closedCalls; };
+    JsonRpcConnection connection(std::make_unique<StalledStream>(shared, env.pool()), env.pool(), std::move(handlers));
+
+    // Stall writerLoop inside stream->write.
+    ASSERT_TRUE(connection.notify("custom/kick", Json::object()).has_value());
+    ASSERT_TRUE(eventually([&] { return shared->writesEntered.load() >= 1; }));
+
+    // Register a pending request that must fail when a document-sync overflow tears down the connection.
+    auto pending = env.pool().spawn(Lane::UserVisible, connection.request("textDocument/hover", Json::object()));
+
+    // Saturate the outgoing queue with non-document-sync notifications; these return Busy without closing.
+    bool saturated = false;
+    for (int i = 0; i < 5000; ++i) {
+        auto sent = connection.notify("custom/flood", Json::object().set("i", i));
+        if (!sent) {
+            EXPECT_EQ(sent.error().code(), ErrorCode::Busy);
+            saturated = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(saturated);
+    EXPECT_FALSE(connection.closed());
+
+    // Dropping a document-sync notification would diverge server state, so it must close the connection.
+    const Json didChange = Json::object()
+                               .set("textDocument", Json::object().set("uri", "file:///overflow.cpp").set("version", 2))
+                               .set("contentChanges", Json::array({Json::object().set("text", "int x = 2;")}));
+    const auto overflow = connection.notify("textDocument/didChange", didChange);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error().code(), ErrorCode::Busy);
+    EXPECT_TRUE(connection.closed());
+
+    const auto pendingResult = pending.join();
+    ASSERT_FALSE(pendingResult.has_value());
+    EXPECT_EQ(pendingResult.error().code(), ErrorCode::IoError);
+    EXPECT_TRUE(eventually([&] { return closedCalls.load() == 1; }));
+    EXPECT_TRUE(eventually([&] { return shared->writeClosed.load(); }));
+
+    const auto after = connection.notify("custom/after", Json::object());
+    ASSERT_FALSE(after.has_value());
+    EXPECT_EQ(after.error().code(), ErrorCode::IoError);
+}
+
 } // namespace

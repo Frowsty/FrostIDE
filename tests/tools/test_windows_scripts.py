@@ -36,6 +36,22 @@ _FROST_GUID = bytes(range(16, 32))
 _APP_GUID = bytes(range(32, 48))
 _DBGENG_GUID = bytes(range(48, 64))
 _UPDATER_GUID = bytes(range(64, 80))
+_CLANG_GUID = bytes(range(80, 96))
+_ANALYZER_GUID = bytes(range(96, 112))
+_MCP_GUID = bytes(range(112, 128))
+_VALIDATOR_GUID = bytes(range(128, 144))
+_HELD_READ_GUID = bytes(range(144, 160))
+_REQUIRED_PE_PDBS = (
+    ("frost.exe", "frost.pdb", _FROST_GUID),
+    ("frost_app.dll", "frost_app.pdb", _APP_GUID),
+    ("frost-clang.exe", "frost-clang.pdb", _CLANG_GUID),
+    ("frost-analyzer.exe", "frost-analyzer.pdb", _ANALYZER_GUID),
+    ("frost-dbgeng-dap.exe", "frost-dbgeng-dap.pdb", _DBGENG_GUID),
+    ("frost-update-apply.exe", "frost-update-apply.pdb", _UPDATER_GUID),
+    ("frostide-mcp.exe", "frostide-mcp.pdb", _MCP_GUID),
+    ("frost-snapshot-validator.exe", "frost-snapshot-validator.pdb", _VALIDATOR_GUID),
+    ("frost_held_read.exe", "frost_held_read.pdb", _HELD_READ_GUID),
+)
 _STAGED_HELPERS = ("frost-clang.exe", "frost-analyzer.exe", "frost-snapshot-validator.exe", "frost_held_read.exe")
 
 
@@ -251,24 +267,15 @@ class StageScriptTest(TempDirTestCase):
         (bin_dir / "project-host").mkdir(parents=True, exist_ok=True)
         (bin_dir / "project-host" / "ProjectHostVsProbe.exe").write_bytes(b"MZ")
         (bin_dir / "project-host" / "ProjectHostVsProbe.exe.config").write_text("<configuration/>", encoding="utf-8")
-        for name in ("frostide-mcp.exe", "crashpad_handler.exe", "conpty.dll", "OpenConsole.exe"):
+        for name in ("crashpad_handler.exe", "conpty.dll", "OpenConsole.exe"):
             (bin_dir / name).write_bytes(b"MZ")
-        for name in _STAGED_HELPERS:
-            (bin_dir / name).write_bytes(b"MZ-fixture:" + name.encode("ascii"))
         (bin_dir / "visualizers").mkdir(exist_ok=True)
         shutil.copyfile(TOOLS.parent / "assets/visualizers/FrostCommon.natvis",
                         bin_dir / "visualizers/FrostCommon.natvis")
-        # frost.exe and frost_app.dll name their PDBs, whose GUID and age match (the symbol archive).
-        (bin_dir / "frost.exe").write_bytes(symbol_fixtures.pe_bytes(_FROST_GUID, 1, "frost.pdb"))
-        (bin_dir / "frost.pdb").write_bytes(symbol_fixtures.msf_bytes(_FROST_GUID))
-        (bin_dir / "frost_app.dll").write_bytes(symbol_fixtures.pe_bytes(_APP_GUID, 1, "frost_app.pdb"))
-        (bin_dir / "frost_app.pdb").write_bytes(symbol_fixtures.msf_bytes(_APP_GUID))
-        (bin_dir / "frost-dbgeng-dap.exe").write_bytes(
-            symbol_fixtures.pe_bytes(_DBGENG_GUID, 1, "frost-dbgeng-dap.pdb"))
-        (bin_dir / "frost-dbgeng-dap.pdb").write_bytes(symbol_fixtures.msf_bytes(_DBGENG_GUID))
-        (bin_dir / "frost-update-apply.exe").write_bytes(
-            symbol_fixtures.pe_bytes(_UPDATER_GUID, 1, "frost-update-apply.pdb"))
-        (bin_dir / "frost-update-apply.pdb").write_bytes(symbol_fixtures.msf_bytes(_UPDATER_GUID))
+        # Every required FrostIDE PE names a matching PDB whose GUID and age match (the symbol archive).
+        for image_name, pdb_name, guid in _REQUIRED_PE_PDBS:
+            (bin_dir / image_name).write_bytes(symbol_fixtures.pe_bytes(guid, 1, pdb_name))
+            (bin_dir / pdb_name).write_bytes(symbol_fixtures.msf_bytes(guid))
         # Even stale SDK/debugger DLLs in the build directory are not redistributed.
         (bin_dir / "dbgeng.dll").write_bytes(b"MZ-NOT-FOR-REDISTRIBUTION")
         (bin_dir / "dbgmodel.dll").write_bytes(b"MZ-NOT-FOR-REDISTRIBUTION")
@@ -296,6 +303,7 @@ class StageScriptTest(TempDirTestCase):
         llvm_major = lock["llvm"]["version"].split(".")[0]
         files = [f"{llvm}/bin/{tool}.exe" for tool in ("clangd", "clang-tidy", "clang-scan-deps", "llvm-cov", "llvm-profdata", "llvm-readobj")]
         files += [f"{llvm}/lib/clang/{llvm_major}/include/stddef.h",
+                 f"{llvm}/lib/clang/{llvm_major}/lib/windows/clang_rt.asan-x86_64.lib",
                  f"lldb-{lock['lldb']['version']}/bin/lldb-dap.exe",
                  f"lldb-{lock['lldb']['version']}/bin/liblldb.dll",
                  f"lldb-{lock['lldb']['version']}/bin/lldb-argdumper.exe",
@@ -430,6 +438,8 @@ class StageScriptTest(TempDirTestCase):
                      f"{luals}/main.lua", f"{luals}/meta/template/basic.lua", "licenses/luals-LICENSE.txt",
                      "roslyn/FrostRoslynHost.dll", "FrostManagedDebug/adapter/netcoredbg.exe"):
             self.assertTrue((destination / name).is_file(), name)
+        self.assertFalse((destination / llvm / "lib" / "clang" / llvm_major / "lib").exists(),
+                         "unused compiler-rt static archives must not be staged")
         self.assertFalse((destination / luals / ".frost-installed").exists(), "the SDK's install marker")
         self.assertFalse((destination / luals / "log").exists(), "a log a run left in the SDK")
         self.assertFalse((destination / luals / "meta/Lua 5.4 en-us utf8").exists(), "SDK-generated meta")
@@ -505,12 +515,15 @@ class StageScriptTest(TempDirTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         archive = self.tmp / "out" / "preview-symbols.zip"
         self.assertIn(f"symbols {archive}", result.stdout)
+        expected_members = sorted(
+            ["symbols.json"] + [member for image, pdb, _ in _REQUIRED_PE_PDBS for member in (image, pdb)]
+        )
         with zipfile.ZipFile(archive) as packed:
-            self.assertEqual(sorted(packed.namelist()),
-                             ["frost-dbgeng-dap.exe", "frost-dbgeng-dap.pdb", "frost-update-apply.exe",
-                              "frost-update-apply.pdb", "frost.exe", "frost.pdb",
-                              "frost_app.dll", "frost_app.pdb", "symbols.json"])
+            self.assertEqual(sorted(packed.namelist()), expected_members)
             self.assertEqual(packed.read("frost_app.pdb"), (build / "src/app/Debug/frost_app.pdb").read_bytes())
+            self.assertEqual(packed.read("frost-clang.pdb"), (build / "src/app/Debug/frost-clang.pdb").read_bytes())
+            self.assertEqual(packed.read("frost-analyzer.pdb"),
+                             (build / "src/app/Debug/frost-analyzer.pdb").read_bytes())
             self.assertEqual(packed.read("frost-dbgeng-dap.pdb"),
                              (build / "src/app/Debug/frost-dbgeng-dap.pdb").read_bytes())
         shutil.rmtree(destination)
@@ -533,21 +546,24 @@ class StageScriptTest(TempDirTestCase):
         self.assertFalse((self.tmp / "stale-symbols.zip").exists())
 
     def test_a_missing_or_stale_dbgeng_pdb_fails_before_staging(self) -> None:
-        for missing in (False, True):
-            with self.subTest(missing=missing):
-                build = self._fake_build()
-                pdb = build / "src/app/Debug/frost-dbgeng-dap.pdb"
-                if missing:
-                    pdb.unlink()
-                else:
-                    pdb.write_bytes(symbol_fixtures.msf_bytes(_DBGENG_GUID, dbi_age=2))
-                destination = self.tmp / "bad-dbgeng-pdb"
-                result = self._stage(build, destination)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("FAIL   frost-dbgeng-dap.exe:", result.stdout)
-                self.assertIn("have no matching PDBs", result.stdout)
-                self.assertFalse(destination.exists())
-                self.assertFalse((self.tmp / "bad-dbgeng-pdb-symbols.zip").exists())
+        for image_name, pdb_name, guid in (("frost-dbgeng-dap.exe", "frost-dbgeng-dap.pdb", _DBGENG_GUID),
+                                           ("frost-clang.exe", "frost-clang.pdb", _CLANG_GUID),
+                                           ("frost-analyzer.exe", "frost-analyzer.pdb", _ANALYZER_GUID)):
+            for missing in (False, True):
+                with self.subTest(image=image_name, missing=missing):
+                    build = self._fake_build()
+                    pdb = build / "src/app/Debug" / pdb_name
+                    if missing:
+                        pdb.unlink()
+                    else:
+                        pdb.write_bytes(symbol_fixtures.msf_bytes(guid, dbi_age=2))
+                    destination = self.tmp / f"bad-{pdb_name}-{missing}"
+                    result = self._stage(build, destination)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"FAIL   {image_name}:", result.stdout)
+                    self.assertIn("have no matching PDBs", result.stdout)
+                    self.assertFalse(destination.exists())
+                    self.assertFalse((self.tmp / f"{destination.name}-symbols.zip").exists())
 
     def _stage_with_failing_deploy(self, build: Path, destination: Path) -> subprocess.CompletedProcess:
         """Stages with a windeployqt that fails (step 4, after FrostIDE's files are copied)."""
@@ -714,7 +730,9 @@ class StageScriptTest(TempDirTestCase):
         self.assertTrue((destination / "frost.exe").is_file())
 
     def test_corrupted_staged_conpty_or_dbgeng_adapter_fails(self) -> None:
-        for name in ("conpty.dll", "frost-dbgeng-dap.exe", "frost-update-apply.exe"):
+        for name in ("conpty.dll", "frost.exe", "frost_app.dll", "frost-clang.exe", "frost-analyzer.exe",
+                     "frost-dbgeng-dap.exe", "frost-update-apply.exe", "frostide-mcp.exe",
+                     "frost-snapshot-validator.exe", "frost_held_read.exe"):
             with self.subTest(image=name):
                 build = self._fake_build()
                 deploy = self.tmp / "tamper-deploy.cmd"

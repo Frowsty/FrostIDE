@@ -595,8 +595,72 @@ TEST(ResourceGovernorTest, EnforcesPerProcessAndCombinedRssCaps) {
     EXPECT_EQ(governor.currentCombinedRssBytes(), 1150ULL * kMiB);
     EXPECT_EQ(governor.peakCombinedRssBytes(), 1150ULL * kMiB);
     EXPECT_TRUE(governor.isCombinedOverRssCap());
+    EXPECT_TRUE(governor.peakCombinedExceededCap());
     EXPECT_EQ(governor.clangdJobs(), 1u);
     EXPECT_EQ(governor.buildJobs(), 1u);
+}
+
+TEST(ResourceGovernorTest, IsCombinedOverRssCapTracksLiveUsageNotLifetimePeak) {
+    ResourceGovernorOptions options;
+    options.clangdRssCapBytes = 4096ULL * kMiB;
+    options.combinedRssCapBytes = 1024ULL * kMiB;
+    options.maxClangdJobs = 8;
+    options.maxBuildJobs = 8;
+    options.hostOverride = HostResources{
+        .logicalCores = 24,
+        .totalPhysicalBytes = 32ULL * kGiB,
+        .availablePhysicalBytes = 16ULL * kGiB,
+        .totalCommitBytes = 32ULL * kGiB,
+        .availableCommitBytes = 16ULL * kGiB,
+    };
+    ResourceGovernor governor(options);
+
+    // Transient spike above combined cap.
+    governor.recordProcessRss(3001, 600ULL * kMiB, HeavyLegKind::BackgroundIndex);
+    governor.recordProcessRss(3002, 600ULL * kMiB, HeavyLegKind::Build);
+    EXPECT_TRUE(governor.isCombinedOverRssCap());
+    EXPECT_TRUE(governor.peakCombinedExceededCap());
+    EXPECT_EQ(governor.clangdJobs(), 1u);
+
+    // Once the build process exits, live combined RSS drops below cap; peak telemetry stays true.
+    governor.unregisterProcess(3002);
+    EXPECT_EQ(governor.currentCombinedRssBytes(), 600ULL * kMiB);
+    EXPECT_FALSE(governor.isCombinedOverRssCap());
+    EXPECT_TRUE(governor.peakCombinedExceededCap());
+    EXPECT_GT(governor.clangdJobs(), 1u);
+}
+
+TEST(ResourceGovernorTest, UnregisterProcessAvoidsPidReuseContaminationAndValidatesPidRange) {
+    ResourceGovernorOptions options;
+    options.clangdRssCapBytes = 512ULL * kMiB;
+    ResourceGovernor governor(options);
+
+    governor.recordProcessRss(4242, 700ULL * kMiB, HeavyLegKind::BackgroundIndex);
+    EXPECT_TRUE(governor.isProcessOverRssCap(4242));
+    governor.unregisterProcess(4242);
+    EXPECT_EQ(governor.currentProcessRssBytes(4242), 0ULL);
+    EXPECT_FALSE(governor.isProcessOverRssCap(4242));
+    EXPECT_EQ(governor.peakProcessRssBytes(4242), 700ULL * kMiB);
+
+    // Reusing PID 4242 starts fresh with no stale peak contamination.
+    governor.recordProcessRss(4242, 100ULL * kMiB, HeavyLegKind::BackgroundIndex);
+    EXPECT_EQ(governor.currentProcessRssBytes(4242), 100ULL * kMiB);
+    EXPECT_EQ(governor.peakProcessRssBytes(4242), 100ULL * kMiB);
+    EXPECT_FALSE(governor.isProcessOverRssCap(4242));
+
+    // Unregistering many historical PIDs evicts old retired peaks instead of growing unboundedly.
+    for (std::int64_t pid = 10000; pid < 10400; ++pid) {
+        governor.recordProcessRss(pid, 16ULL * kMiB, HeavyLegKind::Build);
+        governor.unregisterProcess(pid);
+    }
+    EXPECT_EQ(governor.currentCombinedRssBytes(), 100ULL * kMiB);
+    EXPECT_EQ(governor.peakProcessRssBytes(10000), 0ULL);
+    EXPECT_EQ(governor.peakProcessRssBytes(10399), 16ULL * kMiB);
+
+    // PIDs above 32-bit OS range are rejected rather than truncated.
+    const auto tooLarge = frost::sched::queryProcessRssBytes(static_cast<std::int64_t>(1ULL << 40));
+    ASSERT_FALSE(tooLarge.has_value());
+    EXPECT_EQ(tooLarge.error().code(), ErrorCode::InvalidArgument);
 }
 
 } // namespace

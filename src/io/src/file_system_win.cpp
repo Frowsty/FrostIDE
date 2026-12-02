@@ -116,13 +116,63 @@ struct TempFile {
     UniqueHandle handle;
 };
 
+// Protected DACL granting GENERIC_ALL exclusively to the current process's user SID.
+class CurrentUserPrivateSecurity {
+public:
+    CurrentUserPrivateSecurity() = default;
+    CurrentUserPrivateSecurity(const CurrentUserPrivateSecurity&) = delete;
+    CurrentUserPrivateSecurity& operator=(const CurrentUserPrivateSecurity&) = delete;
+
+    Result<void> initialize(std::string_view path) {
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+            return std::unexpected(lastWin32Error("safeWrite: open process token for", path));
+        const UniqueHandle token(rawToken);
+        DWORD tokenSize = 0;
+        GetTokenInformation(token.get(), TokenUser, nullptr, 0, &tokenSize);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || tokenSize == 0)
+            return std::unexpected(lastWin32Error("safeWrite: size process user SID for", path));
+        m_tokenUser.resize(tokenSize);
+        if (!GetTokenInformation(token.get(), TokenUser, m_tokenUser.data(), tokenSize, &tokenSize))
+            return std::unexpected(lastWin32Error("safeWrite: read process user SID for", path));
+        PSID userSid = reinterpret_cast<TOKEN_USER*>(m_tokenUser.data())->User.Sid;
+        const DWORD aclSize =
+            static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + GetLengthSid(userSid));
+        m_acl.resize(aclSize);
+        auto* acl = reinterpret_cast<PACL>(m_acl.data());
+        if (!InitializeAcl(acl, aclSize, ACL_REVISION) ||
+            !AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, userSid) ||
+            !InitializeSecurityDescriptor(&m_sd, SECURITY_DESCRIPTOR_REVISION) ||
+            !SetSecurityDescriptorDacl(&m_sd, TRUE, acl, FALSE) ||
+            !SetSecurityDescriptorControl(&m_sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+            return std::unexpected(lastWin32Error("safeWrite: build private DACL for", path));
+        }
+        return {};
+    }
+
+    SECURITY_ATTRIBUTES attributes() noexcept {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = &m_sd;
+        sa.bInheritHandle = FALSE;
+        return sa;
+    }
+
+private:
+    std::vector<unsigned char> m_tokenUser;
+    std::vector<unsigned char> m_acl;
+    SECURITY_DESCRIPTOR m_sd{};
+};
+
 /*
  * Creates writeFileAtomic's temp file for `name` in `directory` exclusively, for writing; a name
  * collision (a stale file from a killed process that reused our pid) moves on to the next id.
  * `operation` names the caller in the error ("writeFileAtomic: create temp file for").
  */
 Result<TempFile> createTempFile(std::string_view directory, std::string_view name, std::string_view operation,
-                                std::string_view path) {
+                                std::string_view path, SECURITY_ATTRIBUTES* security = nullptr,
+                                DWORD desiredAccess = GENERIC_WRITE, DWORD shareMode = 0,
+                                DWORD flagsAndAttributes = FILE_ATTRIBUTE_NORMAL) {
     TempFile temp;
     for (int attempt = 0; !temp.handle.valid(); ++attempt) {
         auto tempPath = joinPath(directory, detail::atomicTempName(name, detail::nextUniqueId()), PathStyle::Windows);
@@ -135,8 +185,8 @@ Result<TempFile> createTempFile(std::string_view directory, std::string_view nam
         }
         temp.path = std::move(*tempPath);
         temp.widePath = std::move(*wide);
-        temp.handle.reset(
-            CreateFileW(temp.widePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        temp.handle.reset(CreateFileW(temp.widePath.c_str(), desiredAccess, shareMode, security, CREATE_NEW,
+                                      flagsAndAttributes, nullptr));
         if (!temp.handle.valid()) {
             const DWORD error = GetLastError();
             if (error != ERROR_FILE_EXISTS || attempt >= 16) {
@@ -357,16 +407,96 @@ Result<std::vector<unsigned char>> capturedDacl(HANDLE file, std::string_view pa
     return security;
 }
 
-// Candidate local-NTFS save path: all metadata work is done on an owned temp
-// before a single same-volume handle rename. Unsupported identity metadata is
-// refused before the target or any temp is changed.
+Result<void> copyAlternateStreams(HANDLE original, const std::wstring& wideTarget, const std::wstring& wideTemp,
+                                  SECURITY_ATTRIBUTES* security, std::string_view path) {
+    std::vector<unsigned char> buffer(4096);
+    for (;;) {
+        if (GetFileInformationByHandleEx(original, FileStreamInfo, buffer.data(), static_cast<DWORD>(buffer.size())))
+            break;
+        const DWORD error = GetLastError();
+        if (error == ERROR_MORE_DATA) {
+            if (buffer.size() >= 16U * 1024U * 1024U)
+                return fail(ErrorCode::OutOfRange, "safeWrite: alternate stream list exceeds 16 MiB");
+            buffer.resize(buffer.size() * 2);
+            continue;
+        }
+        if (error == ERROR_HANDLE_EOF || error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)
+            return {};
+        return std::unexpected(win32Error(error, "safeWrite: enumerate alternate streams for", path));
+    }
+
+    std::size_t offset = 0;
+    std::vector<char> chunk(64 * 1024);
+    while (offset + offsetof(FILE_STREAM_INFO, StreamName) <= buffer.size()) {
+        const auto* entry = reinterpret_cast<const FILE_STREAM_INFO*>(buffer.data() + offset);
+        if (entry->StreamNameLength > buffer.size() - offset - offsetof(FILE_STREAM_INFO, StreamName))
+            break;
+        const std::wstring_view streamName(entry->StreamName, entry->StreamNameLength / sizeof(wchar_t));
+        if (streamName != L"::$DATA" && streamName.size() > 6 && streamName.front() == L':' &&
+            streamName.ends_with(L":$DATA")) {
+            const std::wstring suffix(streamName.substr(0, streamName.size() - 6));
+            const std::wstring srcStream = wideTarget + suffix;
+            const std::wstring dstStream = wideTemp + suffix;
+            const UniqueHandle src(CreateFileW(srcStream.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                               nullptr, OPEN_EXISTING,
+                                               FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!src.valid())
+                return std::unexpected(lastWin32Error("safeWrite: open alternate stream for", path));
+            const UniqueHandle dst(CreateFileW(dstStream.c_str(), GENERIC_WRITE, kShareAll, security, CREATE_NEW,
+                                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!dst.valid())
+                return std::unexpected(lastWin32Error("safeWrite: create alternate stream for", path));
+            for (;;) {
+                DWORD got = 0;
+                if (ReadFile(src.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &got, nullptr) == FALSE)
+                    return std::unexpected(lastWin32Error("safeWrite: read alternate stream for", path));
+                if (got == 0)
+                    break;
+                if (const DWORD error = writeAll(dst.get(), std::string_view(chunk.data(), got));
+                    error != ERROR_SUCCESS)
+                    return std::unexpected(win32Error(error, "safeWrite: write alternate stream for", path));
+            }
+            if (FlushFileBuffers(dst.get()) == FALSE)
+                return std::unexpected(lastWin32Error("safeWrite: flush alternate stream for", path));
+        }
+        if (entry->NextEntryOffset == 0)
+            break;
+        offset += entry->NextEntryOffset;
+    }
+    return {};
+}
+
+Result<void> setFileAttributesOnHandle(HANDLE handle, DWORD attributes, std::string_view operation,
+                                       std::string_view path) {
+    FILE_BASIC_INFO basic{};
+    basic.FileAttributes = attributes != 0 ? attributes : FILE_ATTRIBUTE_NORMAL;
+    if (!SetFileInformationByHandle(handle, FileBasicInfo, &basic, sizeof(basic)))
+        return std::unexpected(lastWin32Error(operation, path));
+    return {};
+}
+
+Result<void> setAttributesIfSameIdentity(const std::wstring& wideTarget, const detail::SaveFileIdentity& identity,
+                                         DWORD attributes, std::string_view operation, std::string_view path) {
+    const UniqueHandle handle(CreateFileW(wideTarget.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, kShareAll,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!handle.valid())
+        return std::unexpected(lastWin32Error(operation, path));
+    detail::SaveFileIdentity current{};
+    if (!detail::saveFileIdentity(handle.get(), current) || !(current == identity))
+        return fail(ErrorCode::Busy, std::format("safeWrite '{}': the target changed while saving", path));
+    return setFileAttributesOnHandle(handle.get(), attributes, operation, path);
+}
+
+// Candidate local-NTFS save path: all metadata work is done on an owned temp created with a
+// restrictive current-user DACL before a single same-volume handle rename. Unsupported identity
+// metadata is refused before the target or any temp is changed.
 Result<std::optional<Error>> replaceWithCopy(const std::string& target, const std::wstring& wideTarget,
                                              const detail::SaveFileIdentity& identity, std::string_view data,
                                              std::string_view path) {
     UniqueHandle original;
     for (int attempt = 0;; ++attempt) {
         original.reset(CreateFileW(wideTarget.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+                                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (original.valid())
             break;
         const DWORD error = GetLastError();
@@ -393,9 +523,10 @@ Result<std::optional<Error>> replaceWithCopy(const std::string& target, const st
                                 "this beta; the file was left unchanged. Copy your edits to a new, unencrypted file",
                                 path));
 
-    const DWORD attributes = GetFileAttributesW(wideTarget.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES)
+    BY_HANDLE_FILE_INFORMATION origInfo{};
+    if (!GetFileInformationByHandle(original.get(), &origInfo))
         return std::unexpected(lastWin32Error("safeWrite: read attributes of", path));
+    const DWORD attributes = origInfo.dwFileAttributes;
     if ((attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0)
         return fail(ErrorCode::IoError,
                     std::format("safeWrite '{}': encrypted files are not supported in this beta; "
@@ -414,18 +545,23 @@ Result<std::optional<Error>> replaceWithCopy(const std::string& target, const st
                           &compressionBytes, nullptr) ||
          compressionBytes != sizeof(compression)))
         return std::unexpected(lastWin32Error("safeWrite: read compression of", path));
+    CurrentUserPrivateSecurity privateSecurity;
+    if (auto secInit = privateSecurity.initialize(path); !secInit)
+        return std::unexpected(std::move(secInit.error()));
+    SECURITY_ATTRIBUTES tempSa = privateSecurity.attributes();
     auto temp = createTempFile(parentPath(target, PathStyle::Windows), fileName(target, PathStyle::Windows),
-                               "safeWrite: create temp file for", path);
+                               "safeWrite: create temp file for", path, &tempSa,
+                               GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC, kShareAll,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     if (!temp)
         return std::unexpected(std::move(temp.error()));
     const auto abandon = [&](Error error) -> std::unexpected<Error> {
+        if (temp->handle.valid())
+            static_cast<void>(setFileAttributesOnHandle(temp->handle.get(), FILE_ATTRIBUTE_NORMAL,
+                                                        "safeWrite: clear temp attributes for", path));
         temp->handle.reset();
-        const DWORD attrs = GetFileAttributesW(temp->widePath.c_str());
         DWORD cleanup = ERROR_SUCCESS;
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 &&
-            !SetFileAttributesW(temp->widePath.c_str(), attrs & ~DWORD{FILE_ATTRIBUTE_READONLY}))
-            cleanup = GetLastError();
-        if (cleanup == ERROR_SUCCESS && !DeleteFileW(temp->widePath.c_str())) {
+        if (!DeleteFileW(temp->widePath.c_str())) {
             cleanup = GetLastError();
             if (cleanup == ERROR_FILE_NOT_FOUND)
                 cleanup = ERROR_SUCCESS;
@@ -435,13 +571,6 @@ Result<std::optional<Error>> replaceWithCopy(const std::string& target, const st
                                                         error.describe(), temp->path, cleanup));
         return std::unexpected(std::move(error));
     };
-    temp->handle.reset();
-    if (!CopyFileExW(wideTarget.c_str(), temp->widePath.c_str(), nullptr, nullptr, nullptr, 0))
-        return abandon(lastWin32Error("safeWrite: copy metadata for", path));
-    temp->handle.reset(CreateFileW(temp->widePath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC, kShareAll,
-                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-    if (!temp->handle.valid())
-        return abandon(lastWin32Error("safeWrite: open copied temp for", path));
     PSID originalOwner = nullptr, originalGroup = nullptr, copiedOwner = nullptr, copiedGroup = nullptr;
     PSECURITY_DESCRIPTOR originalDescriptor = nullptr, copiedDescriptor = nullptr;
     const DWORD oldSecurity =
@@ -466,9 +595,8 @@ Result<std::optional<Error>> replaceWithCopy(const std::string& target, const st
                              &returned, nullptr))
             return abandon(lastWin32Error("safeWrite: preserve compression for", path));
     }
-    LARGE_INTEGER zero{};
-    if (!SetFilePointerEx(temp->handle.get(), zero, nullptr, FILE_BEGIN) || !SetEndOfFile(temp->handle.get()))
-        return abandon(lastWin32Error("safeWrite: truncate copied temp for", path));
+    if (auto streams = copyAlternateStreams(original.get(), wideTarget, temp->widePath, &tempSa, path); !streams)
+        return abandon(std::move(streams.error()));
     if (const DWORD error = writeAll(temp->handle.get(), data); error != ERROR_SUCCESS)
         return abandon(win32Error(error, "safeWrite: write copied temp for", path));
     if (!SetFileTime(temp->handle.get(), &creation, nullptr, nullptr))
@@ -477,49 +605,41 @@ Result<std::optional<Error>> replaceWithCopy(const std::string& target, const st
     if (!observedDacl)
         return abandon(std::move(observedDacl.error()));
     if (*observedDacl != *security) {
-        auto* descriptor = reinterpret_cast<PSECURITY_DESCRIPTOR>(security->data());
+        std::vector<unsigned char> restoreBuffer = *security;
+        auto* restoreDescriptor = reinterpret_cast<PSECURITY_DESCRIPTOR>(restoreBuffer.data());
         SECURITY_DESCRIPTOR_CONTROL control{};
         DWORD revision = 0;
-        BOOL present = FALSE, defaulted = FALSE;
-        PACL dacl = nullptr;
-        if (!GetSecurityDescriptorControl(descriptor, &control, &revision) ||
-            !GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted))
+        if (!GetSecurityDescriptorControl(restoreDescriptor, &control, &revision))
             return abandon(lastWin32Error("safeWrite: inspect DACL for", path));
-        const SECURITY_INFORMATION protection =
-            (control & SE_DACL_PROTECTED) != 0 ? PROTECTED_DACL_SECURITY_INFORMATION : 0;
-        if (const DWORD error =
-                SetSecurityInfo(temp->handle.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | protection, nullptr,
-                                nullptr, present ? dacl : nullptr, nullptr);
-            error != ERROR_SUCCESS)
-            return abandon(win32Error(error, "safeWrite: preserve DACL for", path));
+        // On Windows, SetKernelObjectSecurity strips SE_DACL_AUTO_INHERITED unless
+        // SE_DACL_AUTO_INHERIT_REQ is also set on the input descriptor.
+        if ((control & SE_DACL_AUTO_INHERITED) != 0 &&
+            !SetSecurityDescriptorControl(restoreDescriptor, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ)) {
+            return abandon(lastWin32Error("safeWrite: prepare DACL control flags for", path));
+        }
+        // Restore the exact captured self-relative DACL descriptor directly via the kernel object
+        // API so inherited ACEs and control bits are preserved verbatim without re-merging parent
+        // inheritance over already-inherited entries.
+        if (!SetKernelObjectSecurity(temp->handle.get(), DACL_SECURITY_INFORMATION, restoreDescriptor))
+            return abandon(lastWin32Error("safeWrite: preserve DACL for", path));
         observedDacl = capturedDacl(temp->handle.get(), path);
         if (!observedDacl)
             return abandon(std::move(observedDacl.error()));
-        if (save_metadata::onlyDaclAutoInheritanceAdded(*security, *observedDacl)) {
-            // After the normal setter proved every other byte, restore the captured control bit
-            // on the same held candidate. Require exact bytes before allowing publication.
-            const SECURITY_INFORMATION flags =
-                DACL_SECURITY_INFORMATION |
-                (protection ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
-            if (!SetKernelObjectSecurity(temp->handle.get(), flags, descriptor))
-                return abandon(lastWin32Error("safeWrite: restore captured DACL control state for", path));
-            observedDacl = capturedDacl(temp->handle.get(), path);
-            if (!observedDacl)
-                return abandon(std::move(observedDacl.error()));
-        }
         if (*observedDacl != *security)
             return abandon(
                 Error(ErrorCode::IoError,
                       std::format("safeWrite '{}': DACL cannot be preserved; the file was left unchanged", path)));
     }
     const DWORD copiedAttributes = attributes & kSettableAttributes;
-    if (!SetFileAttributesW(temp->widePath.c_str(), copiedAttributes ? copiedAttributes : FILE_ATTRIBUTE_NORMAL))
-        return abandon(lastWin32Error("safeWrite: preserve attributes for", path));
+    if (auto attrsSet =
+            setFileAttributesOnHandle(temp->handle.get(), copiedAttributes, "safeWrite: preserve attributes for", path);
+        !attrsSet)
+        return abandon(std::move(attrsSet.error()));
     if (!FlushFileBuffers(temp->handle.get()))
         return abandon(lastWin32Error("safeWrite: flush copied temp for", path));
     detail::SaveFileIdentity current{};
-    UniqueHandle named(
-        CreateFileW(wideTarget.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING, 0, nullptr));
+    UniqueHandle named(CreateFileW(wideTarget.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!named.valid() || !detail::saveFileIdentity(named.get(), current) || !(current == identity))
         return abandon(Error(ErrorCode::Busy, std::format("safeWrite '{}': target changed while saving", path)));
     const std::wstring journalPath = detail::aliasJournalPath(wideTarget);
@@ -568,11 +688,21 @@ Result<std::optional<Error>> replaceWithCopy(const std::string& target, const st
  * disk fails before any byte changes); then the bytes are written from the start, the end is set
  * and the file flushed.
  */
-Result<void> rewriteInPlace(const std::wstring& wideTarget, std::string_view data, std::string_view path) {
+Result<void> rewriteInPlace(const std::wstring& wideTarget, const detail::SaveFileIdentity& identity,
+                            std::string_view data, std::string_view path) {
     const UniqueHandle file(CreateFileW(wideTarget.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!file.valid()) {
         return std::unexpected(lastWin32Error("safeWrite: open the hard-linked file", path));
+    }
+    BY_HANDLE_FILE_INFORMATION openedInfo{};
+    if (GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &openedInfo) ||
+        (openedInfo.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        return fail(ErrorCode::Busy, std::format("safeWrite '{}': the target is no longer a regular file", path));
+    }
+    detail::SaveFileIdentity opened{};
+    if (!detail::saveFileIdentity(file.get(), opened) || !(opened == identity)) {
+        return fail(ErrorCode::Busy, std::format("safeWrite '{}': the file changed while saving", path));
     }
     LARGE_INTEGER size{};
     if (GetFileSizeEx(file.get(), &size) == FALSE) {
@@ -747,25 +877,25 @@ public:
         if (const DWORD error = writeAll(file.get(), data); error != ERROR_SUCCESS) {
             return abandon(win32Error(error, "writeFileAtomic: write temp file for", path));
         }
+        if (mtime) {
+            static_assert(std::is_same_v<std::filesystem::file_time_type::period, std::ratio<1, 10000000>>,
+                          "Windows file_clock must use 100 ns FILETIME ticks");
+            const auto ticks = mtime->time_since_epoch().count();
+            if (ticks < 0)
+                return abandon(
+                    Error(ErrorCode::InvalidArgument, "writeFileAtomic: timestamp predates Windows FILETIME epoch"));
+            const auto raw = static_cast<std::uint64_t>(ticks);
+            FILETIME ft{};
+            ft.dwLowDateTime = static_cast<DWORD>(raw & 0xFFFFFFFFULL);
+            ft.dwHighDateTime = static_cast<DWORD>(raw >> 32);
+            if (SetFileTime(file.get(), nullptr, nullptr, &ft) == FALSE)
+                return abandon(lastWin32Error("writeFileAtomic: set temporary file time for", path));
+        }
         if (FlushFileBuffers(file.get()) == FALSE) {
             return abandon(lastWin32Error("writeFileAtomic: flush temp file for", path));
         }
         if (CloseHandle(file.release()) == FALSE) {
             return abandon(lastWin32Error("writeFileAtomic: close temp file for", path));
-        }
-        if (mtime) {
-            std::error_code error;
-            std::filesystem::last_write_time(std::filesystem::path(wideTemp), *mtime, error);
-            if (error)
-                return abandon(Error(ErrorCode::IoError,
-                                     std::format("writeFileAtomic: set temporary file time: {}", error.message())));
-            file.reset(CreateFileW(wideTemp.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                   nullptr));
-            if (!file.valid())
-                return abandon(lastWin32Error("writeFileAtomic: reopen timestamped temporary file for", path));
-            if (FlushFileBuffers(file.get()) == FALSE)
-                return abandon(lastWin32Error("writeFileAtomic: flush timestamped temporary file for", path));
-            file.reset();
         }
         // Naming a backup makes both exceptional ReplaceFileW recovery locations explicit.
         const DWORD targetAttributes = mtime ? GetFileAttributesW(wideTarget->c_str()) : INVALID_FILE_ATTRIBUTES;
@@ -848,7 +978,7 @@ public:
         if (!pathReservation.valid())
             return std::unexpected(win32Error(pathReservation.error(), "safeWrite: reserve path", path));
         UniqueHandle probe(CreateFileW(wideTarget.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
-                                       FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+                                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (!probe.valid()) {
             const DWORD error = GetLastError();
             if (errorCodeFromWin32(error) != ErrorCode::NotFound) {
@@ -906,7 +1036,7 @@ public:
         if (!fileReservation.valid())
             return std::unexpected(win32Error(fileReservation.error(), "safeWrite: reserve file", path));
         UniqueHandle current(CreateFileW(wideTarget.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
-                                         FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+                                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         detail::SaveFileIdentity currentIdentity{};
         if (!current.valid() || !detail::saveFileIdentity(current.get(), currentIdentity) ||
             !(currentIdentity == identity))
@@ -950,14 +1080,16 @@ public:
                             std::format("safeWrite '{}': the file is read-only and was left unchanged", path));
             }
             const DWORD writable = attributes & ~DWORD{FILE_ATTRIBUTE_READONLY};
-            if (SetFileAttributesW(wideTarget.c_str(), writable != 0 ? writable : FILE_ATTRIBUTE_NORMAL) == FALSE) {
-                return std::unexpected(lastWin32Error("safeWrite: clear the read-only attribute of", path));
+            if (auto cleared = setAttributesIfSameIdentity(wideTarget, identity, writable,
+                                                           "safeWrite: clear the read-only attribute of", path);
+                !cleared) {
+                return std::unexpected(std::move(cleared.error()));
             }
         }
         const bool inPlace = linked || hasObjectId || encrypted;
         Result<void> written;
         if (inPlace)
-            written = rewriteInPlace(wideTarget, data, path);
+            written = rewriteInPlace(wideTarget, identity, data, path);
         else if (localNtfs) {
             auto copied = replaceWithCopy(canonicalTarget, wideTarget, identity, data, path);
             if (!copied)
@@ -968,7 +1100,9 @@ public:
             written = replaceWithTemp(result.target, wideTarget, data, path);
         if (!written) {
             if (readOnly) {
-                SetFileAttributesW(wideTarget.c_str(), attributes); // Best effort: as it was.
+                static_cast<void>(setAttributesIfSameIdentity(wideTarget, identity, attributes,
+                                                              "safeWrite: restore the read-only attribute of",
+                                                              path)); // Best effort: as it was.
             }
             return std::unexpected(std::move(written.error()));
         }

@@ -22,14 +22,18 @@
 
 #include "search/search_test_util.hpp"
 #include "shell/shell_rig.hpp"
+#include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
+#include <QTimer>
 #include <QTreeWidget>
 #include <gtest/gtest.h>
 
@@ -394,6 +398,69 @@ TEST_F(FindUi, WithoutAnOpenLocationCallbackTheMatchOpensInATab) {
     EXPECT_EQ(rig.editors.last->path(), b);
     ASSERT_EQ(rig.editors.last->gotoCalls.size(), 1U);
     EXPECT_EQ(rig.editors.last->gotoCalls[0], (std::pair<int, int>{2, 10}));
+}
+
+TEST_F(FindUi, ReplacePreCheckErrorSurfacesWarningNotification) {
+    ShellRig rig;
+    ShellWindow window(rig.environment());
+    FindFeature feature(window, featureServices());
+    ASSERT_TRUE(feature.install());
+    selection = QStringLiteral("needle");
+    FindPopup* popup = feature.showPopup(true);
+    ASSERT_NE(popup, nullptr);
+    // Request replace before any search results exist: pre-check error must notify instead of being discarded.
+    emit popup->replaceRequested(false);
+    ASSERT_FALSE(window.notifications().log().empty());
+    EXPECT_EQ(window.notifications().log().back().notification.kind, NotificationKind::Warning);
+}
+
+TEST_F(FindUi, MultiFileReplaceAllRequestedConfirmsBeforeModifyingFiles) {
+    ShellRig rig;
+    ShellWindow window(rig.environment());
+    FindFeature feature(window, featureServices());
+    ASSERT_TRUE(feature.install());
+    selection = QStringLiteral("needle");
+    FindPopup* popup = feature.showPopup(true);
+    ASSERT_NE(popup, nullptr);
+    popup->replacementField()->setText(QStringLiteral("pin"));
+    popup->searchNow();
+    popup->session()->wait();
+    ASSERT_EQ(popup->resultList()->count(), 3);
+
+    const QPointer<FindPopup> popupGuard(popup);
+    const auto requestWithAnswer = [popupGuard](QMessageBox::StandardButton choice) {
+        bool sawPrompt = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &timer, [&sawPrompt, &timer, choice] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                box != nullptr && box->isVisible()) {
+                if (QAbstractButton* btn = box->button(choice)) {
+                    sawPrompt = true;
+                    timer.stop();
+                    btn->click();
+                }
+            }
+        });
+        timer.start(5);
+        if (popupGuard) {
+            emit popupGuard->replaceRequested(true);
+        }
+        timer.stop();
+        return sawPrompt;
+    };
+
+    EXPECT_TRUE(requestWithAnswer(QMessageBox::No));
+    ASSERT_NE(popupGuard, nullptr);
+    EXPECT_TRUE(popupGuard->isOpen());
+    EXPECT_EQ(tree.read(a), "int needle = 1;\n// context\nreturn needle;\n");
+    EXPECT_EQ(tree.read(b), "#pragma once\n    void needle();\n");
+
+    EXPECT_TRUE(requestWithAnswer(QMessageBox::Yes));
+    EXPECT_EQ(tree.read(a), "int pin = 1;\n// context\nreturn pin;\n");
+    EXPECT_EQ(tree.read(b), "#pragma once\n    void pin();\n");
+    ASSERT_FALSE(window.notifications().log().empty());
+    EXPECT_EQ(window.notifications().log().back().notification.text,
+              QStringLiteral("3 replacements in 2 files, 0 skipped"));
 }
 
 } // namespace

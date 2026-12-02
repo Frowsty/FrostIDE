@@ -44,7 +44,57 @@ bool samePath(std::string_view modelPath, std::string_view normalized) noexcept 
         return modelPath == normalized;
 }
 
-bool isCLanguage(std::string_view language) noexcept { return language == "C" || language == "CXX"; }
+bool isCLanguage(std::string_view language) noexcept {
+    return language == "C" || language == "CXX" || language == "CUDA" || language == "OBJC" || language == "OBJCXX";
+}
+
+bool isCxxLanguage(std::string_view language) noexcept {
+    return language == "CXX" || language == "OBJCXX" || language == "CUDA";
+}
+
+std::string_view headerLanguageFlag(std::string_view language) noexcept {
+    if (language == "CXX")
+        return "c++-header";
+    if (language == "OBJC")
+        return "objective-c-header";
+    if (language == "OBJCXX")
+        return "objective-c++-header";
+    if (language == "CUDA")
+        return "cuda";
+    return "c-header";
+}
+
+std::string msCompatibilityVersion(std::string_view compilerVersion) {
+    const std::size_t firstDot = compilerVersion.find('.');
+    if (firstDot == std::string_view::npos || firstDot == 0)
+        return {};
+    const std::string_view major = compilerVersion.substr(0, firstDot);
+    const std::string_view rest = compilerVersion.substr(firstDot + 1);
+    const std::size_t secondDot = rest.find('.');
+    const std::string_view minor = rest.substr(0, secondDot);
+    if (minor.empty())
+        return {};
+    auto isDigits = [](std::string_view s) {
+        return !s.empty() && std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });
+    };
+    if (!isDigits(major) || !isDigits(minor))
+        return {};
+    return std::string(major) + "." + std::string(minor);
+}
+
+bool isTruthyCacheValue(std::string_view value) noexcept {
+    return equalsIgnoringCase(value, "ON") || equalsIgnoringCase(value, "TRUE") || equalsIgnoringCase(value, "YES") ||
+           value == "1";
+}
+
+bool gnuExtensionsEnabled(const CMakeProject& project, const CMakeCompileGroup& group) {
+    if (group.languageExtensions.has_value())
+        return *group.languageExtensions;
+    const std::string key = "CMAKE_" + group.language + "_EXTENSIONS";
+    if (const auto value = project.cacheValue(key))
+        return isTruthyCacheValue(*value);
+    return false;
+}
 
 // Dotted version `a` >= `b` ("19.44.35229.0" >= "19.29.30036.3"); missing parts count as 0.
 bool versionAtLeast(std::string_view a, std::string_view b) {
@@ -102,21 +152,67 @@ std::optional<std::vector<std::string>> commandFor(const CMakeProject& project, 
     if (!toolchain)
         return std::nullopt;
     const CMakeCompilerFrontend frontend = cmakeCompilerFrontend(*toolchain);
-    const bool cxx = group.language == "CXX";
+    const bool cxx = isCxxLanguage(group.language);
+    const bool cuda = group.language == "CUDA";
     std::vector<std::string> args;
     args.push_back(toolchain->compilerPath);
     if (frontend == CMakeCompilerFrontend::Msvc) {
         args.emplace_back("/nologo");
-        if (cxx)
+        if (cxx && !cuda)
             args.emplace_back("/TP");
-        else if (header)
+        else if (header && !cuda)
             args.emplace_back("/TC");
     } else if (frontend == CMakeCompilerFrontend::ClangCl) {
         args.emplace_back("/nologo");
-        if (cxx)
+        if (cxx && !cuda)
             args.emplace_back("-TP");
-        else if (header)
+        else if (header && !cuda)
             args.emplace_back("-TC");
+    }
+    std::vector<std::string> fragmentArgs;
+    bool hasStandardFlag = false;
+    bool hasTargetFlag = false;
+    bool hasSysrootFlag = false;
+    bool hasMsCompatFlag = false;
+    for (const std::string& fragment : group.flags) {
+        for (std::string& argument : splitCompileCommandFragment(fragment, options.shell)) {
+            if (argument.starts_with("-std=") || argument.starts_with("-std:") || argument.starts_with("/std:")) {
+                hasStandardFlag = true;
+            }
+            if (argument == "--target" || argument == "-target" || argument.starts_with("--target=") ||
+                argument.starts_with("-target=")) {
+                hasTargetFlag = true;
+            }
+            if (argument == "--sysroot" || argument == "-isysroot" || argument.starts_with("--sysroot=") ||
+                argument.starts_with("-isysroot")) {
+                hasSysrootFlag = true;
+            }
+            if (argument.starts_with("-fms-compatibility-version") || argument.starts_with("-fmsc-version")) {
+                hasMsCompatFlag = true;
+            }
+            fragmentArgs.push_back(std::move(argument));
+        }
+    }
+    if (!hasTargetFlag && !toolchain->target.empty()) {
+        args.push_back("--target=" + toolchain->target);
+    }
+    if (!hasSysrootFlag && !group.sysroot.empty()) {
+        const std::string sysrootPath = withSeparator(group.sysroot, options.separator);
+        const auto systemName = project.cacheValue("CMAKE_SYSTEM_NAME");
+        if (frontend == CMakeCompilerFrontend::Gnu && systemName && equalsIgnoringCase(*systemName, "Darwin")) {
+            args.emplace_back("-isysroot");
+            args.push_back(sysrootPath);
+        } else {
+            args.push_back("--sysroot=" + sysrootPath);
+        }
+    }
+    const bool emitToolchainMetadata =
+        project.generator != "Ninja" || !toolchain->target.empty() || !group.sysroot.empty();
+    if (frontend == CMakeCompilerFrontend::Msvc && !hasMsCompatFlag && emitToolchainMetadata &&
+        (project.multiConfig || !toolchain->implicitIncludeDirectories.empty() || !toolchain->target.empty())) {
+        if (const std::string compat = msCompatibilityVersion(toolchain->compilerVersion); !compat.empty()) {
+            args.push_back("-fms-compatibility-version=" + compat);
+        }
     }
     for (const std::string& define : group.defines)
         args.push_back("-D" + define);
@@ -127,8 +223,10 @@ std::optional<std::vector<std::string>> commandFor(const CMakeProject& project, 
         frontend == CMakeCompilerFrontend::Msvc &&
         versionAtLeast(toolchain->compilerVersion.empty() ? "0" : toolchain->compilerVersion, "19.29.30036.3");
     bool anySystem = false;
+    std::vector<std::string> seenIncludes;
     for (const CMakeIncludeDirectory& include : group.includeDirectories) {
         const std::string path = withSeparator(include.path, options.separator);
+        seenIncludes.push_back(normalizedOrSelf(include.path));
         if (!include.system) {
             args.push_back("-I" + path);
             continue;
@@ -145,14 +243,25 @@ std::optional<std::vector<std::string>> commandFor(const CMakeProject& project, 
     }
     if (anySystem && external)
         args.emplace_back("-external:W0");
-    bool hasStandardFlag = false;
-    for (const std::string& fragment : group.flags) {
-        for (std::string& argument : splitCompileCommandFragment(fragment, options.shell)) {
-            if (argument.starts_with("-std=") || argument.starts_with("-std:") || argument.starts_with("/std:")) {
-                hasStandardFlag = true;
+    if (emitToolchainMetadata && !toolchain->implicitIncludeDirectories.empty()) {
+        for (const std::string& implicitDir : toolchain->implicitIncludeDirectories) {
+            if (implicitDir.empty())
+                continue;
+            const std::string norm = normalizedOrSelf(implicitDir);
+            if (std::ranges::any_of(seenIncludes, [&](const std::string& s) { return samePath(s, norm); }))
+                continue;
+            seenIncludes.push_back(norm);
+            const std::string path = withSeparator(implicitDir, options.separator);
+            if (frontend == CMakeCompilerFrontend::Msvc || frontend == CMakeCompilerFrontend::ClangCl) {
+                args.push_back("/imsvc" + path);
+            } else {
+                args.emplace_back("-isystem");
+                args.push_back(path);
             }
-            args.push_back(std::move(argument));
         }
+    }
+    for (std::string& argument : fragmentArgs) {
+        args.push_back(std::move(argument));
     }
     if (!hasStandardFlag && !group.languageStandard.empty()) {
         const std::string& stdVal = group.languageStandard;
@@ -175,12 +284,15 @@ std::optional<std::vector<std::string>> commandFor(const CMakeProject& project, 
                     args.emplace_back("/std:clatest");
             }
         } else {
-            args.push_back((cxx ? "-std=c++" : "-std=c") + stdVal);
+            const bool gnuExt = !cuda && gnuExtensionsEnabled(project, group);
+            const std::string_view prefix =
+                cxx ? (gnuExt ? "-std=gnu++" : "-std=c++") : (gnuExt ? "-std=gnu" : "-std=c");
+            args.push_back(std::string(prefix) + stdVal);
         }
     }
     if (header && frontend == CMakeCompilerFrontend::Gnu) {
         args.emplace_back("-x");
-        args.emplace_back(cxx ? "c++-header" : "c-header");
+        args.emplace_back(headerLanguageFlag(group.language));
     }
     args.emplace_back("-c");
     if (frontend == CMakeCompilerFrontend::ClangCl)
@@ -387,7 +499,9 @@ std::optional<CMakeCompileCommand> cmakeCommandInTarget(const CMakeProject& proj
     }
     // A header: the group of the first non-generated compiled source, C++ before C.
     const CMakeCompileGroup* chosen = nullptr;
-    for (const std::string_view language : {std::string_view("CXX"), std::string_view("C")}) {
+    for (const std::string_view language :
+         {std::string_view("CXX"), std::string_view("OBJCXX"), std::string_view("CUDA"), std::string_view("C"),
+          std::string_view("OBJC")}) {
         for (const CMakeSource& source : target.sources) {
             if (source.generated || !source.compileGroup || *source.compileGroup >= target.compileGroups.size())
                 continue;

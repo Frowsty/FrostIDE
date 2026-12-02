@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -189,35 +190,40 @@ HostResources probeHostResources() noexcept {
     if (nprocs > 0) {
         out.logicalCores = static_cast<unsigned>(nprocs);
     }
-    std::ifstream meminfo("/proc/meminfo");
-    std::string line;
-    std::optional<std::uint64_t> memFree;
-    std::optional<std::uint64_t> buffers;
-    std::optional<std::uint64_t> cached;
-    std::optional<std::uint64_t> swapTotal;
-    std::optional<std::uint64_t> swapFree;
-    while (std::getline(meminfo, line)) {
-        if (const auto memTotalVal = parseProcKbLine(line, "MemTotal:")) {
-            out.totalPhysicalBytes = *memTotalVal;
-        } else if (const auto memAvailVal = parseProcKbLine(line, "MemAvailable:")) {
-            out.availablePhysicalBytes = *memAvailVal;
-        } else if (const auto memFreeVal = parseProcKbLine(line, "MemFree:")) {
-            memFree = memFreeVal;
-        } else if (const auto buffersVal = parseProcKbLine(line, "Buffers:")) {
-            buffers = buffersVal;
-        } else if (const auto cachedVal = parseProcKbLine(line, "Cached:")) {
-            cached = cachedVal;
-        } else if (const auto swapTotalVal = parseProcKbLine(line, "SwapTotal:")) {
-            swapTotal = swapTotalVal;
-        } else if (const auto swapFreeVal = parseProcKbLine(line, "SwapFree:")) {
-            swapFree = swapFreeVal;
+    try {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string line;
+        std::optional<std::uint64_t> memFree;
+        std::optional<std::uint64_t> buffers;
+        std::optional<std::uint64_t> cached;
+        std::optional<std::uint64_t> swapTotal;
+        std::optional<std::uint64_t> swapFree;
+        while (std::getline(meminfo, line)) {
+            if (const auto memTotalVal = parseProcKbLine(line, "MemTotal:")) {
+                out.totalPhysicalBytes = *memTotalVal;
+            } else if (const auto memAvailVal = parseProcKbLine(line, "MemAvailable:")) {
+                out.availablePhysicalBytes = *memAvailVal;
+            } else if (const auto memFreeVal = parseProcKbLine(line, "MemFree:")) {
+                memFree = memFreeVal;
+            } else if (const auto buffersVal = parseProcKbLine(line, "Buffers:")) {
+                buffers = buffersVal;
+            } else if (const auto cachedVal = parseProcKbLine(line, "Cached:")) {
+                cached = cachedVal;
+            } else if (const auto swapTotalVal = parseProcKbLine(line, "SwapTotal:")) {
+                swapTotal = swapTotalVal;
+            } else if (const auto swapFreeVal = parseProcKbLine(line, "SwapFree:")) {
+                swapFree = swapFreeVal;
+            }
         }
+        if (out.availablePhysicalBytes == 0 && memFree) {
+            out.availablePhysicalBytes = *memFree + buffers.value_or(0) + cached.value_or(0);
+        }
+        out.totalCommitBytes = out.totalPhysicalBytes + swapTotal.value_or(0);
+        out.availableCommitBytes = out.availablePhysicalBytes + swapFree.value_or(0);
+    } catch (...) {
+        // Clear partial /proc/meminfo totals so the sysinfo fallback below runs cleanly.
+        out.totalPhysicalBytes = 0;
     }
-    if (out.availablePhysicalBytes == 0 && memFree) {
-        out.availablePhysicalBytes = *memFree + buffers.value_or(0) + cached.value_or(0);
-    }
-    out.totalCommitBytes = out.totalPhysicalBytes + swapTotal.value_or(0);
-    out.availableCommitBytes = out.availablePhysicalBytes + swapFree.value_or(0);
     if (out.totalPhysicalBytes == 0) {
         struct sysinfo si{};
         if (::sysinfo(&si) == 0) {
@@ -248,84 +254,96 @@ std::uint64_t currentProcessRssBytes() noexcept {
 
 namespace {
 Result<std::uint64_t> queryProcessMemoryBytes(std::int64_t pid, bool peak) noexcept {
-    if (pid <= 0) {
-        return fail(ErrorCode::InvalidArgument, "process id must be positive");
-    }
+    try {
+        if (pid <= 0) {
+            return fail(ErrorCode::InvalidArgument, "process id must be positive");
+        }
 #ifdef _WIN32
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, static_cast<DWORD>(pid));
-    if (process == nullptr) {
-        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-    }
-    if (process == nullptr) {
-        const DWORD err = GetLastError();
-        if (err == ERROR_INVALID_PARAMETER) {
-            return fail(ErrorCode::NotFound, std::format("process {} does not exist", pid));
+        if (static_cast<std::uint64_t>(pid) > static_cast<std::uint64_t>(std::numeric_limits<DWORD>::max())) {
+            return fail(ErrorCode::InvalidArgument, "process id out of range");
         }
-        if (err == ERROR_ACCESS_DENIED) {
-            return fail(ErrorCode::PermissionDenied, std::format("access denied querying process {}", pid));
+        const auto nativePid = static_cast<DWORD>(pid);
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, nativePid);
+        if (process == nullptr) {
+            process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, nativePid);
         }
-        return fail(ErrorCode::IoError, std::format("OpenProcess({}) failed (Win32 error {})", pid, err));
-    }
-    DWORD exitCode = 0;
-    if (GetExitCodeProcess(process, &exitCode) != 0 && exitCode != STILL_ACTIVE) {
-        CloseHandle(process);
-        return fail(ErrorCode::NotFound, std::format("process {} has already exited", pid));
-    }
-    PROCESS_MEMORY_COUNTERS pmc{};
-    pmc.cb = sizeof(pmc);
-    const BOOL ok = K32GetProcessMemoryInfo(process, &pmc, sizeof(pmc));
-    const DWORD err = ok != 0 ? 0 : GetLastError();
-    CloseHandle(process);
-    if (ok == 0) {
-        return fail(ErrorCode::IoError, std::format("GetProcessMemoryInfo({}) failed (Win32 error {})", pid, err));
-    }
-    if (peak && pmc.PeakWorkingSetSize == 0) {
-        return fail(ErrorCode::Unsupported, std::format("process {} OS peak RSS is unavailable", pid));
-    }
-    return static_cast<std::uint64_t>(peak ? pmc.PeakWorkingSetSize : pmc.WorkingSetSize);
-#else
-    const std::string statusPath = std::format("/proc/{}/status", pid);
-    std::ifstream status(statusPath);
-    if (status.is_open()) {
-        std::string line;
-        while (std::getline(status, line)) {
-            std::string_view trimmed(line);
-            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
-                trimmed.remove_prefix(1);
+        if (process == nullptr) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_INVALID_PARAMETER) {
+                return fail(ErrorCode::NotFound, std::format("process {} does not exist", pid));
             }
-            if (trimmed.starts_with("State:")) {
-                trimmed.remove_prefix(std::string_view("State:").size());
+            if (err == ERROR_ACCESS_DENIED) {
+                return fail(ErrorCode::PermissionDenied, std::format("access denied querying process {}", pid));
+            }
+            return fail(ErrorCode::IoError, std::format("OpenProcess({}) failed (Win32 error {})", pid, err));
+        }
+        DWORD exitCode = 0;
+        if (GetExitCodeProcess(process, &exitCode) != 0 && exitCode != STILL_ACTIVE) {
+            CloseHandle(process);
+            return fail(ErrorCode::NotFound, std::format("process {} has already exited", pid));
+        }
+        PROCESS_MEMORY_COUNTERS pmc{};
+        pmc.cb = sizeof(pmc);
+        const BOOL ok = K32GetProcessMemoryInfo(process, &pmc, sizeof(pmc));
+        const DWORD err = ok != 0 ? 0 : GetLastError();
+        CloseHandle(process);
+        if (ok == 0) {
+            return fail(ErrorCode::IoError, std::format("GetProcessMemoryInfo({}) failed (Win32 error {})", pid, err));
+        }
+        if (peak && pmc.PeakWorkingSetSize == 0) {
+            return fail(ErrorCode::Unsupported, std::format("process {} OS peak RSS is unavailable", pid));
+        }
+        return static_cast<std::uint64_t>(peak ? pmc.PeakWorkingSetSize : pmc.WorkingSetSize);
+#else
+        if (pid > static_cast<std::int64_t>(std::numeric_limits<pid_t>::max())) {
+            return fail(ErrorCode::InvalidArgument, "process id out of range");
+        }
+        const std::string statusPath = std::format("/proc/{}/status", pid);
+        std::ifstream status(statusPath);
+        if (status.is_open()) {
+            std::string line;
+            while (std::getline(status, line)) {
+                std::string_view trimmed(line);
                 while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
                     trimmed.remove_prefix(1);
                 }
-                if (!trimmed.empty() && (trimmed.front() == 'Z' || trimmed.front() == 'X' || trimmed.front() == 'x')) {
-                    return fail(ErrorCode::NotFound, std::format("process {} has already exited", pid));
+                if (trimmed.starts_with("State:")) {
+                    trimmed.remove_prefix(std::string_view("State:").size());
+                    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+                        trimmed.remove_prefix(1);
+                    }
+                    if (!trimmed.empty() &&
+                        (trimmed.front() == 'Z' || trimmed.front() == 'X' || trimmed.front() == 'x')) {
+                        return fail(ErrorCode::NotFound, std::format("process {} has already exited", pid));
+                    }
+                } else if (const auto rss = parseProcKbLine(line, peak ? "VmHWM:" : "VmRSS:")) {
+                    if (peak && *rss == 0) {
+                        return fail(ErrorCode::Unsupported, std::format("process {} OS peak RSS is unavailable", pid));
+                    }
+                    return *rss;
                 }
-            } else if (const auto rss = parseProcKbLine(line, peak ? "VmHWM:" : "VmRSS:")) {
-                if (peak && *rss == 0) {
-                    return fail(ErrorCode::Unsupported, std::format("process {} OS peak RSS is unavailable", pid));
-                }
-                return *rss;
             }
         }
-    }
-    if (peak) {
-        return fail(status.is_open() ? ErrorCode::Unsupported : ErrorCode::NotFound,
-                    std::format("process {} OS peak RSS is unavailable", pid));
-    }
-    const std::string statmPath = std::format("/proc/{}/statm", pid);
-    std::ifstream statm(statmPath);
-    if (!statm.is_open()) {
-        return fail(ErrorCode::NotFound, std::format("process {} does not exist", pid));
-    }
-    std::uint64_t totalPages = 0;
-    std::uint64_t residentPages = 0;
-    if (!(statm >> totalPages >> residentPages) || residentPages == 0) {
-        return fail(ErrorCode::NotFound, std::format("process {} has no resident memory", pid));
-    }
-    const long pageSize = ::sysconf(_SC_PAGESIZE);
-    return residentPages * static_cast<std::uint64_t>(pageSize > 0 ? pageSize : 4096);
+        if (peak) {
+            return fail(status.is_open() ? ErrorCode::Unsupported : ErrorCode::NotFound,
+                        std::format("process {} OS peak RSS is unavailable", pid));
+        }
+        const std::string statmPath = std::format("/proc/{}/statm", pid);
+        std::ifstream statm(statmPath);
+        if (!statm.is_open()) {
+            return fail(ErrorCode::NotFound, std::format("process {} does not exist", pid));
+        }
+        std::uint64_t totalPages = 0;
+        std::uint64_t residentPages = 0;
+        if (!(statm >> totalPages >> residentPages) || residentPages == 0) {
+            return fail(ErrorCode::NotFound, std::format("process {} has no resident memory", pid));
+        }
+        const long pageSize = ::sysconf(_SC_PAGESIZE);
+        return residentPages * static_cast<std::uint64_t>(pageSize > 0 ? pageSize : 4096);
 #endif
+    } catch (...) {
+        return fail(ErrorCode::Internal);
+    }
 }
 } // namespace
 
@@ -666,6 +684,9 @@ void ResourceGovernor::recordProcessRss(std::int64_t pid, std::uint64_t rssBytes
         return;
     }
     LockGuard lock(m_mutex);
+    if (m_retiredProcessPeaks.erase(pid) > 0) {
+        std::erase(m_retiredPeakOrder, pid);
+    }
     ProcessRssEntry& entry = m_processRss[pid];
     entry.leg = leg;
     entry.active = true;
@@ -702,14 +723,25 @@ void ResourceGovernor::unregisterProcess(std::int64_t pid) {
     LockGuard lock(m_mutex);
     auto it = m_processRss.find(pid);
     if (it != m_processRss.end()) {
-        it->second.active = false;
-        it->second.currentBytes = 0;
+        const std::uint64_t retiredPeak = it->second.peakBytes;
+        m_processRss.erase(it);
+        if (m_retiredProcessPeaks.erase(pid) > 0) {
+            std::erase(m_retiredPeakOrder, pid);
+        }
+        while (m_retiredProcessPeaks.size() >= kMaxRetiredPeakEntries && !m_retiredPeakOrder.empty()) {
+            m_retiredProcessPeaks.erase(m_retiredPeakOrder.front());
+            m_retiredPeakOrder.pop_front();
+        }
+        m_retiredProcessPeaks.emplace(pid, retiredPeak);
+        m_retiredPeakOrder.push_back(pid);
     }
 }
 
 void ResourceGovernor::resetRssTracking() {
     LockGuard lock(m_mutex);
     m_processRss.clear();
+    m_retiredProcessPeaks.clear();
+    m_retiredPeakOrder.clear();
     m_peakLegRssBytes = {0, 0, 0};
     m_peakCombinedRssBytes = 0;
 }
@@ -726,7 +758,11 @@ std::uint64_t ResourceGovernor::currentProcessRssBytes(std::int64_t pid) const {
 std::uint64_t ResourceGovernor::peakProcessRssBytes(std::int64_t pid) const {
     LockGuard lock(m_mutex);
     const auto it = m_processRss.find(pid);
-    return it != m_processRss.end() ? it->second.peakBytes : 0;
+    if (it != m_processRss.end()) {
+        return it->second.peakBytes;
+    }
+    const auto retired = m_retiredProcessPeaks.find(pid);
+    return retired != m_retiredProcessPeaks.end() ? retired->second : 0;
 }
 
 std::uint64_t ResourceGovernor::peakLegRssBytes(HeavyLegKind leg) const {
@@ -769,7 +805,12 @@ bool ResourceGovernor::isCombinedOverRssCap() const {
             total += entry.currentBytes;
         }
     }
-    return total > m_options.combinedRssCapBytes || m_peakCombinedRssBytes > m_options.combinedRssCapBytes;
+    return total > m_options.combinedRssCapBytes;
+}
+
+bool ResourceGovernor::peakCombinedExceededCap() const {
+    LockGuard lock(m_mutex);
+    return m_peakCombinedRssBytes > m_options.combinedRssCapBytes;
 }
 
 } // namespace frost::sched

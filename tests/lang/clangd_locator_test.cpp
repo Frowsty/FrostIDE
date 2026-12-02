@@ -260,6 +260,43 @@ TEST(ClangdArguments, ResourceDirAndTrustedQueryDriverFollowPolicy) {
     EXPECT_NE(std::ranges::find(restrictedArgs, "--resource-dir=" + bundledRes), restrictedArgs.end());
     EXPECT_EQ(
         std::ranges::count_if(restrictedArgs, [](const std::string& a) { return a.starts_with("--query-driver"); }), 0);
+
+    // Setting/Path origins must not inherit FROST_SDK/FROST_LLVM_ROOT resource-dir fallback
+    // when their own binary tree does not match the pinned LLVM version.
+    const std::string externalClangd = frost::io::joinPath(dir("llvm-19"), "bin/" + kExe()).value();
+    EXPECT_EQ(frost::lang::findClangResourceDir(fs, externalClangd, ClangdOrigin::Setting), "");
+    EXPECT_EQ(frost::lang::findClangResourceDir(fs, externalClangd, ClangdOrigin::Path), "");
+
+    // defaultTrustedQueryDriver covers GNU/Clang/Intel C/C++ drivers without matching bare synthetic
+    // "clang" or cl-mode "clang-cl" (SystemIncludeExtractor injects -isystem, which breaks --driver-mode=cl).
+    const std::string_view driverGlob = frost::lang::defaultTrustedQueryDriver();
+    for (const std::string_view token : {"**/clang.exe", "**/*-clang", "**/cc.exe", "**/icx*"}) {
+        EXPECT_NE(driverGlob.find(token), std::string_view::npos) << token;
+    }
+    EXPECT_EQ(driverGlob.find("**/clang,"), std::string_view::npos);
+    EXPECT_EQ(driverGlob.find("clang-cl"), std::string_view::npos);
+}
+
+TEST(ClangdArguments, RestrictedModeDropsResponseFilesAndTwoTokenBypassForms) {
+    const auto has = [](const std::vector<std::string>& args, std::string_view flag) {
+        return std::ranges::find(args, flag) != args.end();
+    };
+    const std::vector<std::string> extras{"@evil.rsp", "--query-driver",  "/usr/bin/*",  "-query-driver",
+                                          "/opt/**",   "--enable-config", "true",        "-enable-config",
+                                          "true",      "--enable-config", "--clang-tidy"};
+    frost::lang::ClangdLaunchOptions launchOptions;
+    launchOptions.trusted = false;
+    launchOptions.extraArguments = extras;
+    const auto restricted = frost::lang::clangdArguments(launchOptions, std::nullopt);
+    EXPECT_FALSE(has(restricted, "@evil.rsp"));
+    EXPECT_FALSE(has(restricted, "--query-driver"));
+    EXPECT_FALSE(has(restricted, "-query-driver"));
+    EXPECT_FALSE(has(restricted, "/usr/bin/*"));
+    EXPECT_FALSE(has(restricted, "/opt/**"));
+    EXPECT_FALSE(has(restricted, "--enable-config"));
+    EXPECT_FALSE(has(restricted, "-enable-config"));
+    EXPECT_FALSE(has(restricted, "true"));
+    EXPECT_TRUE(has(restricted, "--clang-tidy"));
 }
 
 TEST(RestartPolicy, BacksOffExponentiallyUpToTheCap) {

@@ -183,7 +183,6 @@ def resolve_signing_seed(repo_root: Path, config_arg: Path | None, seed_arg: str
         candidates.append(Path(env_cfg))
     candidates.extend(
         [
-            repo_root / "signing.config.json",
             Path("E:/FrostBuilds/signing/release-signing.json"),
             Path.home() / ".frost" / "release-signing.json",
         ]
@@ -228,7 +227,7 @@ def main() -> int:
         "--config",
         type=Path,
         default=None,
-        help="Path to JSON signing config file containing 'seed_hex' (default: signing.config.json or E:/FrostBuilds/signing/release-signing.json)",
+        help="Path to JSON signing config file containing 'seed_hex' (default: E:/FrostBuilds/signing/release-signing.json or ~/.frost/release-signing.json)",
     )
     parser.add_argument("--version", default=default_version, help="Release version (default: from version.json)")
     parser.add_argument("--build", type=int, default=default_build, help="Monotonic integer build number")
@@ -267,7 +266,16 @@ def main() -> int:
             "public_key_hex": pub_hex,
             "repo": args.repo or "Frowsty/FrostIDE",
         }
-        cfg_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        text = json.dumps(payload, indent=2) + "\n"
+        fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(text)
+        os.chmod(cfg_path, 0o600)
         print(f"Wrote new signing config to: {cfg_path}")
         print(f"Public key hex (embed in workbench.cpp / FROST_UPDATE_PUBLIC_KEY_HEX): {pub_hex}")
         return 0

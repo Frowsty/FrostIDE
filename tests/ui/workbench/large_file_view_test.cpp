@@ -250,5 +250,50 @@ TEST_F(LargeFileViewTest, Utf8SplitAtPageEndIsPreviewedButTruncatedSequenceAtEof
     auto* label = view->widget()->findChild<QLabel*>(QStringLiteral("largeFileState"));
     ASSERT_TRUE(waitUntil([&] { return label->text().contains(QStringLiteral("unsupported")); }));
 }
+TEST_F(LargeFileViewTest, LineSeekTerminatesCleanlyWhenTruncatedReaderReturnsEmptyBytes) {
+    struct TruncatedFs final : io::IFileSystem {
+        std::shared_ptr<std::atomic<int>> reads = std::make_shared<std::atomic<int>>(0);
+        io::RandomAccessOpener randomAccessOpener() const override {
+            return [r = reads](std::string_view) -> Result<std::unique_ptr<io::IRandomAccessReader>> {
+                struct CountingReader final : io::IRandomAccessReader {
+                    std::shared_ptr<std::atomic<int>> counter;
+                    explicit CountingReader(std::shared_ptr<std::atomic<int>> c) : counter(std::move(c)) {}
+                    std::uint64_t size() const noexcept override { return 1024U * 1024U; }
+                    Result<std::string> read(std::uint64_t offset, std::size_t, std::stop_token) override {
+                        ++(*counter);
+                        return offset == 0 ? std::string("line1\nline2\n") : std::string{};
+                    }
+                };
+                return std::unique_ptr<io::IRandomAccessReader>(new CountingReader(r));
+            };
+        }
+        Result<std::string> readFile(std::string_view) override { return fail(ErrorCode::Unsupported); }
+        Result<void> writeFileAtomic(std::string_view, std::string_view) override {
+            return fail(ErrorCode::Unsupported);
+        }
+        Result<io::FileStatus> status(std::string_view) override {
+            return io::FileStatus{io::FileType::Regular, 1024U * 1024U, {}};
+        }
+        Result<std::vector<io::DirEntry>> listDirectory(std::string_view) override {
+            return fail(ErrorCode::Unsupported);
+        }
+        Result<io::DirListing> listDirectoryWithDiagnostics(std::string_view) override {
+            return fail(ErrorCode::Unsupported);
+        }
+        Result<void> createDirectories(std::string_view) override { return fail(ErrorCode::Unsupported); }
+        Result<void> removeFile(std::string_view) override { return fail(ErrorCode::Unsupported); }
+        Result<void> removeDirectory(std::string_view) override { return fail(ErrorCode::Unsupported); }
+        Result<bool> exists(std::string_view) override { return true; }
+    };
+    TruncatedFs fs;
+    Host host;
+    auto view = makeLargeFileView(fs, "/truncated.txt", host);
+    ASSERT_TRUE(waitUntil([&] { return host.changes > 0; }));
+    const int before = host.changes;
+    view->goToLine(500, 1);
+    ASSERT_TRUE(waitUntil([&] { return host.changes > before; }));
+    EXPECT_LT(fs.reads->load(), 20);
+    EXPECT_EQ(view->status().line, 3);
+}
 } // namespace
 } // namespace frost::ui::test

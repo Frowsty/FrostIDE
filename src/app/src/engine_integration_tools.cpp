@@ -10,6 +10,7 @@
 
 #include "engine_integration_internal.hpp"
 #include <QCheckBox>
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -205,10 +206,11 @@ void EngineIntegration::Impl::capturePerformanceSources(std::uint64_t revision) 
                 digests.emplace(key, digest);
             }
         }
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, sources = std::move(sources), digests = std::move(digests), expectedIdentity, expectedEpoch,
              expectedRoot, trustRevisionCapture, revision]() mutable {
                 if (!self)

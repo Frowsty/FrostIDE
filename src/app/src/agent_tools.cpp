@@ -46,6 +46,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <set>
 #ifdef _WIN32
@@ -133,6 +134,7 @@ struct AgentTools::State {
     Workbench& owner;
     std::function<bool()> admitted;
     QString root, token, instance, discovery, config, hooks;
+    qint64 expiresAt = 0;
     QStringList ownedFiles;
     std::unique_ptr<io::LocalIpcOwner> listener;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(false);
@@ -156,9 +158,19 @@ struct AgentTools::State {
         QString tool;
     };
     std::map<QString, Task> tasks;
+    struct PendingMutation {
+        QString task;
+        QString tool;
+        QJsonObject args;
+    };
+    std::deque<PendingMutation> pendingMutations;
+    bool approvalActive = false;
     State(AgentTools& self, Workbench& owner, std::function<bool()> admitted)
         : self(self), owner(owner), admitted(std::move(admitted)) {}
-    bool live() const { return alive->load() && admitted() && owner.projectRoot() == utf8(root); }
+    bool live() const {
+        return alive->load() && (expiresAt == 0 || QDateTime::currentSecsSinceEpoch() < expiresAt) && admitted() &&
+               owner.projectRoot() == utf8(root);
+    }
     DocumentEditorView* openView(const std::string& path) const {
         for (auto* view : owner.editors().views()) {
             const auto physical = owner.m_services.fs.physicalPath(view->path());
@@ -515,6 +527,21 @@ struct AgentTools::State {
                                    Json::object().set("applied", true).set("status", static_cast<int>(applied->status)))
                              : Result<Json>(std::unexpected(applied.error())));
     }
+    void enqueueMutation(QString task, QString tool, QJsonObject args) {
+        pendingMutations.push_back(PendingMutation{std::move(task), std::move(tool), std::move(args)});
+        if (approvalActive)
+            return;
+        QPointer<AgentTools> guard(&self);
+        while (guard && !pendingMutations.empty()) {
+            PendingMutation next = std::move(pendingMutations.front());
+            pendingMutations.pop_front();
+            approvalActive = true;
+            mutation(next.task, next.tool, next.args);
+            if (!guard)
+                return;
+            approvalActive = false;
+        }
+    }
     void mutation(const QString& task, const QString& tool, const QJsonObject& args) {
         if (!live() || !tasks.contains(task) || tasks.at(task).status == "cancelled")
             return;
@@ -788,9 +815,10 @@ Result<void> AgentTools::start(const QString& root, const QString& configDirecto
         if (!alive->load())
             return fail(ErrorCode::Cancelled, "MCP consent ended");
         auto waiter = std::make_shared<Waiter>();
-        if (!guard ||
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr ||
             !QMetaObject::invokeMethod(
-                guard,
+                app,
                 [guard, waiter, input = std::move(input)] {
                     {
                         std::lock_guard lock(waiter->mutex);
@@ -852,13 +880,11 @@ Result<void> AgentTools::start(const QString& root, const QString& configDirecto
         stop();
         return fail(ErrorCode::NotFound, "the staged frostide-mcp proxy is unavailable");
     }
-    const QJsonObject record{{"kind", "frostide-mcp"},
-                             {"pid", QCoreApplication::applicationPid()},
-                             {"root", root},
-                             {"instance", m->instance},
-                             {"key", qs(key)},
-                             {"token", m->token},
-                             {"expires", QDateTime::currentSecsSinceEpoch() + 8 * 60 * 60}};
+    m->expiresAt = QDateTime::currentSecsSinceEpoch() + 8 * 60 * 60;
+    const QJsonObject record{{"kind", "frostide-mcp"}, {"pid", QCoreApplication::applicationPid()},
+                             {"root", root},           {"instance", m->instance},
+                             {"key", qs(key)},         {"token", m->token},
+                             {"expires", m->expiresAt}};
     const QJsonObject config{
         {"mcpServers",
          QJsonObject{{"frostide", QJsonObject{{"type", "stdio"},
@@ -903,6 +929,8 @@ void AgentTools::stop() {
     m->config.clear();
     m->hooks.clear();
     m->token.clear();
+    m->expiresAt = 0;
+    m->pendingMutations.clear();
     m->tasks.clear();
     m->pages.clear();
     m->stopHook.reset();
@@ -1036,7 +1064,7 @@ void AgentTools::request(const QJsonObject& request, Reply reply) {
                                                {"status", "input_required"},
                                                {"ttl", 8 * 60 * 60 * 1000},
                                                {"pollInterval", 250}}}}));
-        QTimer::singleShot(0, this, [this, task, tool, args] { m->mutation(task, tool, args); });
+        QTimer::singleShot(0, this, [this, task, tool, args] { m->enqueueMutation(task, tool, args); });
         return;
     }
     if (tool == "read_file") {

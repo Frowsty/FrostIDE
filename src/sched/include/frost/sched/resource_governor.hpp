@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -180,7 +181,10 @@ public:
     [[nodiscard]] std::uint64_t combinedRssCapBytes() const noexcept { return m_options.combinedRssCapBytes; }
 
     [[nodiscard]] bool isProcessOverRssCap(std::int64_t pid) const;
+    // Live cap check: true only when the sum of currently active processes exceeds combinedRssCapBytes().
     [[nodiscard]] bool isCombinedOverRssCap() const;
+    // Telemetry check: true if the monotonic session high-water mark ever exceeded combinedRssCapBytes().
+    [[nodiscard]] bool peakCombinedExceededCap() const;
 
 private:
     friend class HeavyLegLease;
@@ -196,6 +200,8 @@ private:
         bool active = true;
     };
 
+    static constexpr std::size_t kMaxRetiredPeakEntries = 256;
+
     ResourceGovernorOptions m_options;
     mutable Mutex m_mutex;
     std::condition_variable m_cv;
@@ -203,6 +209,8 @@ private:
     std::optional<HeavyLegKind> m_exclusiveLeg FROST_GUARDED_BY(m_mutex);
     std::array<unsigned, 3> m_legActivityCount FROST_GUARDED_BY(m_mutex){0, 0, 0};
     std::map<std::int64_t, ProcessRssEntry> m_processRss FROST_GUARDED_BY(m_mutex);
+    std::map<std::int64_t, std::uint64_t> m_retiredProcessPeaks FROST_GUARDED_BY(m_mutex);
+    std::deque<std::int64_t> m_retiredPeakOrder FROST_GUARDED_BY(m_mutex);
     std::array<std::uint64_t, 3> m_peakLegRssBytes FROST_GUARDED_BY(m_mutex){0, 0, 0};
     std::uint64_t m_peakCombinedRssBytes FROST_GUARDED_BY(m_mutex) = 0;
 };

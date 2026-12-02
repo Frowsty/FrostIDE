@@ -12,6 +12,7 @@
 
 #include "frost/core/assert.hpp"
 #include "frost/core/clock.hpp"
+#include "frost/core/log.hpp"
 #include "frost/diag/crash_reporter.hpp"
 #include "frost/diag/fatal_handlers.hpp"
 #include "frost/io/scripted_process_launcher.hpp"
@@ -20,7 +21,10 @@
 #include "support/crash_dialogs.hpp"
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <mutex>
 #include <regex>
 #include <string>
 #include <vector>
@@ -286,12 +290,99 @@ TEST(FatalHandlersDeathTest, TerminateReachesTheReporter) {
         testing::ExitedWithCode(frost::diag::kInMemoryFatalExit), "fatal terminate: std::terminate called");
 }
 
-TEST(FatalHandlers, ObservedViolationsOnlyLog) {
-    // A handler call with terminating == false returns (observe semantic).
-    const frost::contracts::Violation violation{frost::contracts::Kind::Assertion, "x",
-                                                std::source_location::current()};
+struct CapturedLogRecord {
+    frost::log::Level level;
+    std::string category;
+    std::string message;
+};
+
+class CapturingLogSink final : public frost::log::ISink {
+public:
+    void write(frost::log::Level level, std::string_view category, std::string_view message) noexcept override {
+        try {
+            const std::scoped_lock lock(m_mutex);
+            m_records.push_back(CapturedLogRecord{level, std::string(category), std::string(message)});
+        } catch (...) {
+            m_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void flush() noexcept override {}
+
+    std::vector<CapturedLogRecord> records() const {
+        const std::scoped_lock lock(m_mutex);
+        return m_records;
+    }
+
+    std::size_t dropped() const noexcept { return m_dropped.load(std::memory_order_relaxed); }
+
+private:
+    mutable std::mutex m_mutex;
+    std::vector<CapturedLogRecord> m_records;
+    std::atomic<std::size_t> m_dropped{0};
+};
+
+class ScopedLogSink final {
+public:
+    ScopedLogSink(frost::log::ISink& sink, frost::log::Level level)
+        : m_previousLevel(frost::log::level()), m_previousSink(frost::log::setSink(&sink)) {
+        frost::log::setLevel(level);
+    }
+
+    ~ScopedLogSink() {
+        frost::log::setLevel(m_previousLevel);
+        (void)frost::log::setSink(m_previousSink);
+    }
+
+    ScopedLogSink(const ScopedLogSink&) = delete;
+    ScopedLogSink& operator=(const ScopedLogSink&) = delete;
+
+private:
+    frost::log::Level m_previousLevel;
+    frost::log::ISink* m_previousSink;
+};
+
+[[noreturn]] void observedViolationChild() {
+    frost::test::disableCrashDialogs();
+    static frost::diag::InMemoryCrashReporter reporter;
+    if (!reporter.start(config()).has_value()) {
+        std::exit(2);
+    }
+    frost::diag::installFatalHandlers(reporter);
+    const frost::contracts::Violation violation{frost::contracts::Kind::Assertion, "x", std::source_location::current(),
+                                                false};
     frost::diag::contractViolationHandler(violation);
-    SUCCEED();
+    if (!reporter.dumps().empty() || reporter.annotation(frost::diag::AnnotationKey::Reason).has_value() ||
+        reporter.annotation(frost::diag::AnnotationKey::Message).has_value()) {
+        std::exit(3);
+    }
+    std::exit(0);
+}
+
+TEST(FatalHandlersDeathTest, ObservedViolationWritesNoCrashReport) {
+    // Even with an active crash reporter installed, terminating == false logs and returns without
+    // triggering crashNow(), writing dumps, or setting fatal annotations.
+    EXPECT_EXIT(observedViolationChild(), testing::ExitedWithCode(0), "");
+}
+
+TEST(FatalHandlers, ObservedViolationsOnlyLog) {
+    // A handler call with terminating == false logs a Critical contract record and returns without
+    // triggering a crash report (observe semantic).
+    CapturingLogSink sink;
+    const ScopedLogSink guard(sink, frost::log::Level::Info);
+    const std::source_location where = std::source_location::current();
+    const frost::contracts::Violation violation{frost::contracts::Kind::Assertion, "x", where, false};
+    ASSERT_FALSE(violation.terminating);
+    frost::diag::contractViolationHandler(violation);
+    EXPECT_EQ(frost::diag::fatalReporter(), nullptr);
+    EXPECT_EQ(sink.dropped(), 0u);
+    const std::vector<CapturedLogRecord> records = sink.records();
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(records[0].level, frost::log::Level::Critical);
+    EXPECT_EQ(records[0].category, "contract");
+    EXPECT_TRUE(records[0].message.contains("assertion violated: x")) << records[0].message;
+    EXPECT_TRUE(records[0].message.contains(where.file_name())) << records[0].message;
+    EXPECT_TRUE(records[0].message.contains(std::to_string(where.line()))) << records[0].message;
 }
 
 } // namespace

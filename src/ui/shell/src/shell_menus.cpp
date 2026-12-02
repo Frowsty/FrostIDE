@@ -204,7 +204,6 @@ constexpr std::array kRefactorMenu{
     act("refactor.extractVariable"),
     act("refactor.extractConstant"),
     act("refactor.extractField"),
-    act("refactor.extractParameter"),
     act("refactor.inline"),
     sep(),
     act("refactor.move"),

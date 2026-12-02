@@ -57,6 +57,7 @@
 #include <QTimer>
 
 #include <cstring>
+#include <unordered_set>
 #include <utility>
 
 namespace frost::app {
@@ -68,6 +69,23 @@ constexpr std::string_view kLog = "workbench";
 QString text(const char* source) { return ui::qtr("frost::app::Workbench", source); }
 
 QString qs(std::string_view utf8) { return QString::fromUtf8(utf8.data(), static_cast<qsizetype>(utf8.size())); }
+
+// Coalesces bursts of BuildController::diagnosticAdded signals into one marker refresh per file.
+class DiagnosticMarkerBatcher final : public QObject {
+public:
+    explicit DiagnosticMarkerBatcher(QObject* parent) : QObject(parent) {
+        setObjectName(QStringLiteral("_frostDiagMarkerBatcher"));
+    }
+    std::unordered_set<std::string> pendingKeys;
+    bool flushQueued = false;
+};
+
+DiagnosticMarkerBatcher& diagnosticMarkerBatcher(Workbench& workbench) {
+    if (auto* existing = static_cast<DiagnosticMarkerBatcher*>(
+            workbench.findChild<QObject*>(QStringLiteral("_frostDiagMarkerBatcher"), Qt::FindDirectChildrenOnly)))
+        return *existing;
+    return *new DiagnosticMarkerBatcher(&workbench);
+}
 
 } // namespace
 
@@ -356,8 +374,10 @@ void Workbench::attach(ui::ShellWindow& window) {
     connect(launcher, &LauncherWindow::closedByUser, this, [this] {
         m_exitConfirmed = true; // The user closed the launcher; the IDE window is not showing.
         // A vetoed close (the unsaved-changes prompt) leaves later closes to general.confirmExit.
-        if (m_window && !m_window->close())
+        if (m_window && !m_window->close()) {
             m_exitConfirmed = false;
+            return;
+        }
         QCoreApplication::quit();
     });
     refreshRecent();
@@ -372,16 +392,44 @@ void Workbench::attach(ui::ShellWindow& window) {
         if (m_window && outcome.counts.errors > 0) {
             m_window->toolWindows().show(ui::tool_windows::kProblems, false);
         }
+        diagnosticMarkerBatcher(*this).pendingKeys.clear();
         refreshAllMarkers();
     });
     connect(m_build.get(), &ui::BuildController::diagnosticAdded, this, [this](const build::BuildDiagnostic& d) {
-        if (!d.path.empty()) {
-            for (DocumentEditorView* view : m_editors->views())
-                if (lang::documentKey(view->path()) == lang::documentKey(d.path))
-                    refreshMarkers(*view);
+        if (d.path.empty()) {
+            return;
         }
+        auto& batcher = diagnosticMarkerBatcher(*this);
+        batcher.pendingKeys.insert(lang::documentKey(d.path));
+        if (batcher.flushQueued) {
+            return;
+        }
+        batcher.flushQueued = true;
+        QPointer<Workbench> self(this);
+        QMetaObject::invokeMethod(
+            &batcher,
+            [self, batcherPtr = QPointer<DiagnosticMarkerBatcher>(&batcher)] {
+                if (!batcherPtr) {
+                    return;
+                }
+                batcherPtr->flushQueued = false;
+                if (!self || !self->m_editors) {
+                    batcherPtr->pendingKeys.clear();
+                    return;
+                }
+                auto keys = std::exchange(batcherPtr->pendingKeys, {});
+                for (DocumentEditorView* view : self->m_editors->views()) {
+                    if (keys.contains(lang::documentKey(view->path()))) {
+                        self->refreshMarkers(*view);
+                    }
+                }
+            },
+            Qt::QueuedConnection);
     });
-    connect(m_build.get(), &ui::BuildController::diagnosticsCleared, this, [this] { refreshAllMarkers(); });
+    connect(m_build.get(), &ui::BuildController::diagnosticsCleared, this, [this] {
+        diagnosticMarkerBatcher(*this).pendingKeys.clear();
+        refreshAllMarkers();
+    });
     connect(m_build.get(), &ui::BuildController::requestFailed, this,
             [this](const QString& message) { notify(text("Build"), message, ui::NotificationKind::Error); });
 

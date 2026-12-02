@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
+#include <format>
+#include <set>
 #include <utility>
 
 namespace frost::term {
@@ -16,6 +19,19 @@ namespace {
 
 // Lines of scrollback waitForText searches besides the visible screen.
 constexpr int kSearchScrollback = 200;
+// Upper bound on queued outbound terminal input when a child stops reading stdin.
+constexpr std::size_t kMaxQueueBytes = 4 * 1024 * 1024;
+
+struct CloseCoordinator {
+    Mutex mutex;
+    std::condition_variable cv;
+    std::set<const TerminalSession*> closing FROST_GUARDED_BY(mutex);
+};
+
+CloseCoordinator& closeCoordinator() {
+    [[clang::no_destroy]] static CloseCoordinator coordinator;
+    return coordinator;
+}
 
 } // namespace
 
@@ -33,23 +49,41 @@ Result<std::unique_ptr<TerminalSession>> TerminalSession::start(IPtyLauncher& la
     std::unique_ptr<TerminalSession> session(
         new TerminalSession(std::move(*pty), size, scrollbackLines, std::move(observer)));
     TerminalSession* self = session.get();
-    self->m_reader = std::thread([self] { self->readerLoop(); });
-    self->m_writer = std::thread([self] { self->writerLoop(); });
-    self->m_waiter = std::thread([self] { self->waiterLoop(); });
+    try {
+        self->m_reader = std::thread([self] { self->readerLoop(); });
+        self->m_writer = std::thread([self] { self->writerLoop(); });
+        self->m_waiter = std::thread([self] { self->waiterLoop(); });
+    } catch (const std::exception& error) {
+        self->close();
+        return fail(ErrorCode::IoError, std::format("cannot start terminal session thread: {}", error.what()));
+    } catch (...) {
+        self->close();
+        return fail(ErrorCode::IoError, "cannot start terminal session thread");
+    }
     return session;
 }
 
 TerminalSession::~TerminalSession() { close(); }
 
 void TerminalSession::close() {
-    if (m_closed.exchange(true, std::memory_order_acq_rel)) {
-        return;
+    CloseCoordinator& coordinator = closeCoordinator();
+    {
+        UniqueLock lock(coordinator.mutex);
+        while (coordinator.closing.contains(this)) {
+            coordinator.cv.wait(lock.native());
+        }
+        if (m_closed.load(std::memory_order_acquire)) {
+            return;
+        }
+        m_closed.store(true, std::memory_order_release);
+        coordinator.closing.insert(this);
     }
     // The tree first: a pending read then ends, a blocked write fails and the wait returns.
     m_pty->close();
     {
         LockGuard lock(m_queueMutex);
         m_stopWriter = true;
+        m_queue.clear();
         m_queueChanged.notify_all();
     }
     for (std::thread* thread : {&m_reader, &m_writer, &m_waiter}) {
@@ -57,6 +91,11 @@ void TerminalSession::close() {
             thread->join();
         }
     }
+    {
+        LockGuard lock(coordinator.mutex);
+        coordinator.closing.erase(this);
+    }
+    coordinator.cv.notify_all();
 }
 
 void TerminalSession::readerLoop() {
@@ -132,10 +171,14 @@ void TerminalSession::flushOutputLocked() {
 
 void TerminalSession::enqueue(const std::string& bytes) {
     LockGuard lock(m_queueMutex);
-    if (m_stopWriter) {
+    if (m_stopWriter || bytes.empty()) {
         return;
     }
-    m_queue += bytes;
+    if (m_queue.size() >= kMaxQueueBytes) {
+        return;
+    }
+    const std::size_t room = kMaxQueueBytes - m_queue.size();
+    m_queue.append(bytes.data(), std::min(bytes.size(), room));
     m_queueChanged.notify_all();
 }
 

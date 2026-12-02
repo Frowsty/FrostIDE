@@ -21,8 +21,12 @@
 
 #include "pty_buffer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -123,12 +127,18 @@ private:
     HANDLE m_handle = nullptr;
 };
 
-COORD toCoord(PtySize size) noexcept { return COORD{static_cast<SHORT>(size.columns), static_cast<SHORT>(size.rows)}; }
+COORD toCoord(PtySize size) noexcept {
+    constexpr auto kMaxCoord = static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max());
+    const auto columns = std::clamp<std::uint16_t>(size.columns, 1, kMaxCoord);
+    const auto rows = std::clamp<std::uint16_t>(size.rows, 1, kMaxCoord);
+    return COORD{static_cast<SHORT>(columns), static_cast<SHORT>(rows)};
+}
 
 class ConPty final : public IPty {
 public:
     ConPty(Hpcon console, Handle input, Handle output, std::unique_ptr<io::IProcess> process)
-        : m_console(console), m_input(std::move(input)), m_output(std::move(output)), m_process(std::move(process)) {
+        : m_console(console), m_input(std::move(input)), m_inputRaw(m_input.get()), m_output(std::move(output)),
+          m_process(std::move(process)) {
         m_reader = std::thread([this] { drain(); });
     }
     ~ConPty() override { close(); }
@@ -175,9 +185,14 @@ public:
     Result<std::vector<io::ContainedProcess>> containedProcesses() override { return m_process->containedProcesses(); }
 
     void close() noexcept override {
-        if (m_closing.exchange(true, std::memory_order_acq_rel)) {
+        // Serialize concurrent callers (e.g. ~ConPty() racing explicit close()) so the second
+        // caller waits for m_reader.join() instead of destroying a joinable std::thread.
+        LockGuard closeLock(m_closeMutex);
+        if (m_closed) {
             return;
         }
+        m_closing.store(true, std::memory_order_release);
+        m_closed = true;
         m_buffer.abandon();
         // The shell's tree first (the Job Object), then the console host; the reader drains meanwhile.
         static_cast<void>(m_process->terminate());
@@ -189,18 +204,59 @@ public:
             }
         }
         if (m_reader.joinable()) {
+            // Wait briefly for the console host's exit to break the output pipe naturally.
+            {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                UniqueLock lock(m_readerMutex);
+                while (!m_readerDone) {
+                    if (m_readerCv.wait_until(lock.native(), deadline) == std::cv_status::timeout) {
+                        break;
+                    }
+                }
+            }
+            // If a surviving descendant or stalled host still holds the pipe write end open,
+            // cancel the synchronous ReadFile so m_reader.join() never hangs permanently.
+            m_cancelRead.store(true, std::memory_order_release);
+            for (;;) {
+                {
+                    UniqueLock lock(m_readerMutex);
+                    if (m_readerDone) {
+                        break;
+                    }
+                }
+                static_cast<void>(CancelIoEx(m_output.get(), nullptr));
+                static_cast<void>(CancelSynchronousIo(m_reader.native_handle()));
+                const auto sliceDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                UniqueLock lock(m_readerMutex);
+                while (!m_readerDone) {
+                    if (m_readerCv.wait_until(lock.native(), sliceDeadline) == std::cv_status::timeout) {
+                        break;
+                    }
+                }
+                if (m_readerDone) {
+                    break;
+                }
+            }
             m_reader.join();
         }
-        // A writer blocked on the input pipe failed when the host exited, so the lock is free now.
+        if (m_inputRaw != nullptr && m_inputRaw != INVALID_HANDLE_VALUE) {
+            static_cast<void>(CancelIoEx(m_inputRaw, nullptr));
+        }
+        // Any blocked writer failed when the host exited or via CancelIoEx, so the lock is free now.
         LockGuard lock(m_writeMutex);
         m_input.reset();
+        m_inputRaw = nullptr;
     }
 
 private:
-    // The reader thread: copies the output into m_buffer until the pipe breaks (the host exited).
+    // The reader thread: copies the output into m_buffer until the pipe breaks (the host exited)
+    // or close() cancels a stalled read.
     void drain() noexcept {
         std::array<char, 64 * 1024> chunk{};
         for (;;) {
+            if (m_cancelRead.load(std::memory_order_acquire)) {
+                break;
+            }
             DWORD count = 0;
             if (ReadFile(m_output.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &count, nullptr) == FALSE ||
                 count == 0) {
@@ -210,16 +266,28 @@ private:
             static_cast<void>(m_buffer.append(std::string_view(chunk.data(), count)));
         }
         m_buffer.finish();
+        {
+            LockGuard lock(m_readerMutex);
+            m_readerDone = true;
+        }
+        m_readerCv.notify_all();
     }
 
+    Mutex m_closeMutex;
+    bool m_closed FROST_GUARDED_BY(m_closeMutex) = false;
     Mutex m_consoleMutex;
     Hpcon m_console FROST_GUARDED_BY(m_consoleMutex);
     Mutex m_writeMutex;
     Handle m_input FROST_GUARDED_BY(m_writeMutex);
+    HANDLE m_inputRaw = nullptr; // Valid until close() resets m_input under m_writeMutex.
     Handle m_output;
     std::unique_ptr<io::IProcess> m_process;
     detail::OutputBuffer m_buffer;
     std::atomic<bool> m_closing{false};
+    std::atomic<bool> m_cancelRead{false};
+    Mutex m_readerMutex;
+    std::condition_variable m_readerCv;
+    bool m_readerDone FROST_GUARDED_BY(m_readerMutex) = false;
     std::thread m_reader;
 };
 

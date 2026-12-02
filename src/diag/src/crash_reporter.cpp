@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <format>
+#include <mutex>
 #include <ranges>
 #include <thread>
 
@@ -99,6 +100,7 @@ constinit crashpad::StringAnnotation<1024> g_message("frost.message");
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization): constinit enforces compile-time construction.
 constinit crashpad::StringAnnotation<4096> g_frames("frost.frames");
 
+constinit std::once_flag g_registerOnce;
 constinit std::atomic<bool> g_registered{false};
 constinit std::atomic<bool> g_framesSet{false};
 constinit std::atomic<std::uint64_t> g_fatalOwner{0};
@@ -109,8 +111,12 @@ std::string_view withoutNul(std::string_view value) noexcept { return value.subs
 } // namespace
 
 void registerAnnotations() noexcept {
-    if (!g_registered.exchange(true, std::memory_order_acq_rel)) {
-        crashpad::AnnotationList::Register();
+    try {
+        std::call_once(g_registerOnce, [] {
+            crashpad::AnnotationList::Register();
+            g_registered.store(true, std::memory_order_release);
+        });
+    } catch (...) { // NOLINT(bugprone-empty-catch): noexcept annotation registration cannot propagate exceptions.
     }
 }
 

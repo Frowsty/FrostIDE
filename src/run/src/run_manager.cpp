@@ -22,6 +22,8 @@ namespace frost::run {
 
 namespace {
 
+constexpr std::size_t kMaxQueuedOutputTasks = 65536;
+
 // Characters a POSIX shell word may hold unquoted (displayCommandLine).
 bool shellSafe(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -215,10 +217,13 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
     bool stopping FROST_GUARDED_BY(queueMutex) = false;
     std::thread worker;
 
-    void post(std::function<void()> task) {
+    void post(std::function<void()> task, bool droppable = false) {
         {
             LockGuard lock(queueMutex);
             if (stopping) {
+                return;
+            }
+            if (droppable && tasks.size() >= kMaxQueuedOutputTasks) {
                 return;
             }
             tasks.push_back(std::move(task));
@@ -261,6 +266,12 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
     // ---- Event delivery; only on the dispatcher thread, never with `mutex` held.
 
     void deliverPhase(const RunStatus& status, const std::shared_ptr<const RunHandlers>& handlers) const {
+        {
+            LockGuard lock(mutex);
+            if (closing) {
+                return;
+            }
+        }
         if (options.listener.onPhaseChanged) {
             options.listener.onPhaseChanged(status);
         }
@@ -270,11 +281,18 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
     }
 
     void deliverFinished(const RunResult& result, const std::shared_ptr<const RunHandlers>& handlers) {
-        if (options.listener.onFinished) {
-            options.listener.onFinished(result);
+        bool isClosing = false;
+        {
+            LockGuard lock(mutex);
+            isClosing = closing;
         }
-        if (handlers && handlers->onFinished) {
-            handlers->onFinished(result);
+        if (!isClosing) {
+            if (options.listener.onFinished) {
+                options.listener.onFinished(result);
+            }
+            if (handlers && handlers->onFinished) {
+                handlers->onFinished(result);
+            }
         }
         activeCount.fetch_sub(1);
     }
@@ -415,7 +433,8 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
         callbacks.onOutput = [weak, id](build::RunStream stream, std::string_view text) {
             if (const auto self = weak.lock()) {
                 State* raw = self.get();
-                raw->post([raw, id, stream, text = std::string(text)] { raw->output(id, stream, text); });
+                raw->post([raw, id, stream, text = std::string(text)] { raw->output(id, stream, text); },
+                          /*droppable=*/true);
             }
         };
         callbacks.onExited = [weak, id, index](const build::RunExit& exit) {
@@ -442,6 +461,7 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
         }
         RunStatus status;
         std::shared_ptr<const RunHandlers> handlers;
+        bool isClosing = false;
         {
             LockGuard lock(mutex);
             const auto it = runs.find(id);
@@ -455,10 +475,13 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
             if (run.stopRequested) {
                 run.taskSession->stop(); // stop() came while the task was being launched.
             }
+            isClosing = closing;
             status = snapshot(run);
             handlers = run.handlers;
         }
-        deliverPhase(status, handlers);
+        if (!isClosing) {
+            deliverPhase(status, handlers);
+        }
     }
 
     void taskExited(RunId id, std::size_t index, const build::RunExit& exit) {
@@ -600,7 +623,8 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
         callbacks.onOutput = [weak, id](build::RunStream stream, std::string_view text) {
             if (const auto self = weak.lock()) {
                 State* raw = self.get();
-                raw->post([raw, id, stream, text = std::string(text)] { raw->output(id, stream, text); });
+                raw->post([raw, id, stream, text = std::string(text)] { raw->output(id, stream, text); },
+                          /*droppable=*/true);
             }
         };
         callbacks.onExited = [weak, id](const build::RunExit& exit) {
@@ -634,6 +658,7 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
         }
         RunStatus status;
         std::shared_ptr<const RunHandlers> handlers;
+        bool isClosing = false;
         {
             LockGuard lock(mutex);
             const auto it = runs.find(id);
@@ -649,16 +674,22 @@ struct RunManager::State : std::enable_shared_from_this<RunManager::State> {
                 run.session->stop(); // stop() came while the program was being launched.
                 run.status.phase = RunPhase::Stopping;
             }
+            isClosing = closing;
             status = snapshot(run);
             handlers = run.handlers;
         }
-        deliverPhase(status, handlers);
+        if (!isClosing) {
+            deliverPhase(status, handlers);
+        }
     }
 
     void output(RunId id, build::RunStream stream, const std::string& text) {
         std::shared_ptr<const RunHandlers> handlers;
         {
             LockGuard lock(mutex);
+            if (closing) {
+                return;
+            }
             const auto it = runs.find(id);
             if (it == runs.end()) {
                 return;

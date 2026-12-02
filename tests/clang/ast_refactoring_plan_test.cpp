@@ -268,4 +268,18 @@ TEST_F(AstRefactoring, SafeDeleteRemovesOnlyUnreferencedLocalsAndInternalFunctio
     refused(plan("static int used(int x){return x;}\ntemplate<class T> auto call(T x){return used(x);}\n",
                  "safe-delete", "used"));
 }
+TEST_F(AstRefactoring, FileLocalRefactoringsOnlyParseAnchorTranslationUnit) {
+    const std::vector<std::pair<std::string, std::string>> brokenSibling{
+        {"unrelated_broken.cpp", "this is not valid C++ @@@;\n"}};
+    auto extracted = plan("static int source(){return 2+3;}\nint main(){return source();}\n", "extract-variable", "2+3",
+                          {}, "extracted", false, {}, brokenSibling);
+    ASSERT_EQ(extracted.stringAt("status"), "ready") << extracted.dump();
+    EXPECT_EQ(extracted.find("translationUnitConfigurations")->asUnsigned(), 1U);
+    EXPECT_NE(after(extracted).find("const auto extracted = 2+3;"), std::string::npos);
+
+    auto inlined = plan("int main(){const int x = 2+3; return x;}\n", "inline-variable", "x = 2+3", {}, "unused", false,
+                        {}, brokenSibling);
+    ASSERT_EQ(inlined.stringAt("status"), "ready") << inlined.dump();
+    EXPECT_EQ(inlined.find("translationUnitConfigurations")->asUnsigned(), 1U);
+}
 } // namespace

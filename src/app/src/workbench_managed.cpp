@@ -422,9 +422,9 @@ void Workbench::startManaged(const std::string& root) {
     if (!cliHome.isEmpty())
         options.environment.emplace_back("DOTNET_CLI_HOME", cliHome.toUtf8().toStdString());
     options.onLifecycle = [self = QPointer<Workbench>(this)] {
-        if (self)
+        if (QCoreApplication* app = QCoreApplication::instance())
             QMetaObject::invokeMethod(
-                self.data(),
+                app,
                 [self] {
                     // Only the managed server's own documents: a lifecycle change must not cancel a
                     // Structure request another server (clangd) is answering for the current file.
@@ -435,9 +435,17 @@ void Workbench::startManaged(const std::string& root) {
     };
     m_managed = std::make_shared<lang::ManagedService>(m_services.launcher, io::AsyncContext{*m_reactor, *m_pool},
                                                        std::move(options));
-    m_managedListener = m_managed->diagnostics().addListener([this](const lang::FileDiagnostics& data) {
-        QMetaObject::invokeMethod(this, [this, file = data.file] { onManagedDiagnostics(file); }, Qt::QueuedConnection);
-    });
+    m_managedListener =
+        m_managed->diagnostics().addListener([self = QPointer<Workbench>(this)](const lang::FileDiagnostics& data) {
+            if (QCoreApplication* app = QCoreApplication::instance())
+                QMetaObject::invokeMethod(
+                    app,
+                    [self, file = data.file] {
+                        if (self)
+                            self->onManagedDiagnostics(file);
+                    },
+                    Qt::QueuedConnection);
+        });
     if (auto started = m_managed->start(); !started) {
         log::warn("workbench", "C# language server startup: {}", started.error().describe());
         stopManaged();
@@ -470,6 +478,12 @@ void Workbench::stopManaged() {
         m_liveMarkers.erase(lang::documentKey(view->path()));
         refreshMarkers(*view);
     }
+    std::erase_if(m_retiredManaged, [](auto& task) {
+        if (!task.ready())
+            return false;
+        task.join();
+        return true;
+    });
     auto old = std::move(m_managed);
     m_retiredManaged.push_back(m_pool->spawn(sched::Lane::Background, stopOwnedManaged(std::move(old))));
     refreshLiveProblems();

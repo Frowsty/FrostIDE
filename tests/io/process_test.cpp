@@ -1629,4 +1629,30 @@ TEST(RealProcessLauncher, RequestedResidentMemoryLimitIsUnsupported) {
 }
 #endif
 
+TEST(RealProcessLauncher, AbandonStdinUnblocksBlockedWriterConcurrently) {
+    ProcessSpec spec = childSpec({"sleep", "60000"});
+    spec.stdinMode = Stdio::Pipe;
+    auto process = frost::io::realProcessLauncher().launch(spec);
+    ASSERT_TRUE(process.has_value()) << process.error().describe();
+
+    // Write enough bytes to fill the OS pipe buffer so writeStdin() blocks until abandoned.
+    const std::string payload(4 * 1024 * 1024, 'x');
+    std::optional<frost::Result<void>> writeResult;
+    std::thread writer([&] { writeResult = (*process)->writeStdin(payload); });
+
+    std::this_thread::sleep_for(50ms);
+    const auto beforeAbandon = std::chrono::steady_clock::now();
+    (*process)->abandonStdin();
+    (*process)->abandonStdin(); // Idempotent.
+    writer.join();
+
+    EXPECT_LT(std::chrono::steady_clock::now() - beforeAbandon, 5s);
+    ASSERT_TRUE(writeResult.has_value());
+    ASSERT_FALSE(writeResult->has_value());
+    EXPECT_EQ(writeResult->error().code(), ErrorCode::Cancelled);
+    EXPECT_EQ((*process)->writeStdin("after").error().code(), ErrorCode::Cancelled);
+    static_cast<void>((*process)->terminate());
+    static_cast<void>((*process)->wait(5s));
+}
+
 } // namespace

@@ -16,12 +16,16 @@
 #include "debug_test_util.hpp"
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <format>
 #include <future>
+#include <latch>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace frost::debug {
@@ -844,6 +848,104 @@ TEST(DebugSessionInternal, SameProgramComparesPathsPerPlatformRules) {
 #ifdef _WIN32
     EXPECT_TRUE(sameProgram(R"(C:\Work\App.exe)", "c:/work/app.EXE"));
 #endif
+}
+
+TEST(DebugSessionInternal, DestructorDrainsInFlightClientCallWithoutUaf) {
+    struct Shared {
+        std::latch closeEntered{1};
+        std::latch allowFinish{1};
+        std::atomic<bool> destroyed{false};
+        std::atomic<bool> aliveAfterRelease{false};
+        Mutex mutex;
+        IDebugAdapterClient::Completion disconnectDone FROST_GUARDED_BY(mutex);
+        std::thread::id readerThreadId FROST_GUARDED_BY(mutex);
+    };
+    auto shared = std::make_shared<Shared>();
+
+    class BlockingClient final : public IDebugAdapterClient {
+    public:
+        explicit BlockingClient(std::shared_ptr<Shared> s) : m_shared(std::move(s)) {}
+        ~BlockingClient() override { m_shared->destroyed.store(true, std::memory_order_release); }
+        std::int64_t request(std::string command, rpc::Json, Completion done) override {
+            if (command == "disconnect") {
+                LockGuard lock(m_shared->mutex);
+                m_shared->disconnectDone = std::move(done);
+                return ++m_seq;
+            }
+            if (done) {
+                done(rpc::Json::object());
+            }
+            return ++m_seq;
+        }
+        void cancel(std::int64_t) override {}
+        void setSupportsCancel(bool) noexcept override {}
+        void close() noexcept override {
+            bool onReaderThread = false;
+            {
+                LockGuard lock(m_shared->mutex);
+                onReaderThread = std::this_thread::get_id() == m_shared->readerThreadId;
+            }
+            if (onReaderThread) {
+                m_shared->closeEntered.count_down();
+                m_shared->allowFinish.wait();
+                m_shared->aliveAfterRelease.store(!m_shared->destroyed.load(std::memory_order_acquire),
+                                                  std::memory_order_release);
+            }
+            m_closed.store(true, std::memory_order_release);
+        }
+        bool closed() const noexcept override { return m_closed.load(std::memory_order_acquire); }
+        std::size_t pendingRequests() const override { return 0; }
+
+    private:
+        std::shared_ptr<Shared> m_shared;
+        std::atomic<bool> m_closed{false};
+        std::atomic<std::int64_t> m_seq{0};
+    };
+
+    auto session = DebugSession::start(
+        [&](const DapHandlers&) -> Result<std::unique_ptr<IDebugAdapterClient>> {
+            return std::make_unique<BlockingClient>(shared);
+        },
+        rpc::Json::object().set("program", workPath("App/App.exe")), {}, DebugSessionCallbacks{});
+    ASSERT_NE(session, nullptr);
+
+    // Complete stop() synchronously before any destruction so only the reader-thread completion races ~DebugSession().
+    session->stop();
+
+    IDebugAdapterClient::Completion disconnectDone;
+    {
+        LockGuard lock(shared->mutex);
+        disconnectDone = std::move(shared->disconnectDone);
+    }
+    ASSERT_TRUE(static_cast<bool>(disconnectDone));
+
+    std::thread reader([shared, done = std::move(disconnectDone)]() mutable {
+        {
+            LockGuard lock(shared->mutex);
+            shared->readerThreadId = std::this_thread::get_id();
+        }
+        // Runs DebugSession::State::disconnect's completion -> self->acquireClient()->close() on this thread.
+        done(rpc::Json::object());
+    });
+    shared->closeEntered.wait();
+
+    std::atomic<bool> destructorDone{false};
+    std::thread destroyer([&] {
+        session.reset();
+        destructorDone.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(shared->destroyed.load(std::memory_order_acquire));
+    EXPECT_FALSE(destructorDone.load(std::memory_order_acquire));
+
+    shared->allowFinish.count_down();
+    reader.join();
+    destroyer.join();
+
+    EXPECT_TRUE(shared->aliveAfterRelease.load(std::memory_order_acquire));
+    EXPECT_TRUE(shared->destroyed.load(std::memory_order_acquire));
+    EXPECT_TRUE(destructorDone.load(std::memory_order_acquire));
 }
 
 } // namespace

@@ -163,9 +163,10 @@ private:
 
 class SymbolRewriteAction final : public clang::ASTFrontendAction {
 public:
-    SymbolRewriteAction(std::string oldName, std::string newName, unsigned& rewriteCount)
-        : m_oldName(std::move(oldName)), m_newName(std::move(newName)), m_callback(m_oldName, m_offsets),
-          m_rewriteCount(rewriteCount) {
+    SymbolRewriteAction(std::string oldName, std::string newName, bool inPlace, unsigned& rewriteCount,
+                        bool& writeFailed)
+        : m_oldName(std::move(oldName)), m_newName(std::move(newName)), m_inPlace(inPlace),
+          m_callback(m_oldName, m_offsets), m_rewriteCount(rewriteCount), m_writeFailed(writeFailed) {
         using namespace clang::ast_matchers;
         m_finder.addMatcher(namedDecl(hasName(m_oldName)).bind("decl"), &m_callback);
         m_finder.addMatcher(declRefExpr(to(namedDecl(hasName(m_oldName)))).bind("ref"), &m_callback);
@@ -199,7 +200,10 @@ public:
                 llvm::outs() << original;
             }
         }
-        (void)m_rewriter.overwriteChangedFiles();
+        if (m_inPlace && m_rewriter.overwriteChangedFiles()) {
+            m_writeFailed = true;
+            llvm::errs() << "frost-clang: failed to write rewritten file\n";
+        }
     }
 
     std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance& /*ci*/,
@@ -210,26 +214,32 @@ public:
 private:
     std::string m_oldName;
     std::string m_newName;
+    bool m_inPlace = false;
     std::set<unsigned> m_offsets;
     clang::Rewriter m_rewriter;
     clang::ast_matchers::MatchFinder m_finder;
     SymbolRewriteMatchCallback m_callback;
     unsigned& m_rewriteCount;
+    bool& m_writeFailed;
 };
 
 class SymbolRewriteActionFactory final : public clang::tooling::FrontendActionFactory {
 public:
-    SymbolRewriteActionFactory(std::string oldName, std::string newName, unsigned& rewriteCount)
-        : m_oldName(std::move(oldName)), m_newName(std::move(newName)), m_rewriteCount(rewriteCount) {}
+    SymbolRewriteActionFactory(std::string oldName, std::string newName, bool inPlace, unsigned& rewriteCount,
+                               bool& writeFailed)
+        : m_oldName(std::move(oldName)), m_newName(std::move(newName)), m_inPlace(inPlace),
+          m_rewriteCount(rewriteCount), m_writeFailed(writeFailed) {}
 
     std::unique_ptr<clang::FrontendAction> create() override {
-        return std::make_unique<SymbolRewriteAction>(m_oldName, m_newName, m_rewriteCount);
+        return std::make_unique<SymbolRewriteAction>(m_oldName, m_newName, m_inPlace, m_rewriteCount, m_writeFailed);
     }
 
 private:
     std::string m_oldName;
     std::string m_newName;
+    bool m_inPlace = false;
     unsigned& m_rewriteCount;
+    bool& m_writeFailed;
 };
 
 std::string detectClangResourceDir() {
@@ -259,10 +269,10 @@ std::string detectClangResourceDir() {
 }
 
 int runSymbolRewriter(int argc, char* argv[]) {
-    // Expected: frost-clang --rewrite-symbol <old> <new> <file> [-- <compile-flags...>]
+    // Expected: frost-clang --rewrite-symbol <old> <new> [--in-place] <file> [-- <compile-flags...>]
     if (argc < 5) {
-        llvm::errs()
-            << "usage: frost-clang --rewrite-symbol <old-symbol> <new-symbol> <file> [-- <compile-flags...>]\n";
+        llvm::errs() << "usage: frost-clang --rewrite-symbol <old-symbol> <new-symbol> [--in-place] <file> [-- "
+                        "<compile-flags...>]\n";
         return 2;
     }
     const std::string oldName = argv[2];
@@ -273,6 +283,7 @@ int runSymbolRewriter(int argc, char* argv[]) {
     }
 
     std::string sourceFile;
+    bool inPlace = false;
     int dashDashIndex = argc;
     for (int i = 4; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -281,6 +292,7 @@ int runSymbolRewriter(int argc, char* argv[]) {
             break;
         }
         if (arg == "--in-place") {
+            inPlace = true;
             continue;
         }
         if (sourceFile.empty()) {
@@ -320,10 +332,14 @@ int runSymbolRewriter(int argc, char* argv[]) {
     }
 
     unsigned rewriteCount = 0;
-    SymbolRewriteActionFactory factory(oldName, newName, rewriteCount);
+    bool writeFailed = false;
+    SymbolRewriteActionFactory factory(oldName, newName, inPlace, rewriteCount, writeFailed);
     const int status = tool.run(&factory);
     if (status != 0) {
         return status;
+    }
+    if (writeFailed) {
+        return 1;
     }
     if (rewriteCount == 0) {
         llvm::errs() << "frost-clang: symbol '" << oldName << "' not found in " << absSource << "\n";

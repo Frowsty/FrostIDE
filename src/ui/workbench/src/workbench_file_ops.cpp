@@ -439,17 +439,6 @@ Result<void> Workbench::deletePath(std::string_view path) {
         return std::unexpected(std::move(status.error()));
     }
     const bool isDir = status->type == io::FileType::Directory;
-    if (isDir) {
-        if (auto removed = m_services.fs.removeAll(canonical); !removed) {
-            notifyError(text("Cannot delete %1").arg(nativePath(canonical)), removed.error());
-            return std::unexpected(std::move(removed.error()));
-        }
-    } else {
-        if (auto removed = m_services.fs.remove(canonical); !removed) {
-            notifyError(text("Cannot delete %1").arg(nativePath(canonical)), removed.error());
-            return std::unexpected(std::move(removed.error()));
-        }
-    }
     std::vector<std::string> openToClose;
     for (EditorTabGroup* group : m_shell.tabs().groups()) {
         for (int i = 0; i < group->count(); ++i) {
@@ -469,17 +458,35 @@ Result<void> Workbench::deletePath(std::string_view path) {
             }
         }
     }
+    // Close (and prompt to save/discard) open tabs BEFORE removing files from disk so a cancelled
+    // unsaved-changes prompt never leaves the user prompted to save an already-deleted file.
     for (const std::string& p : openToClose) {
         for (EditorTabGroup* group : m_shell.tabs().groups()) {
             for (;;) {
                 const int idx = group->indexOf(p);
-                if (idx < 0 || !group->close(idx)) {
+                if (idx < 0) {
                     break;
+                }
+                if (!group->close(idx)) {
+                    return fail(ErrorCode::Cancelled, "Delete cancelled because an open file was not closed.");
                 }
             }
         }
+    }
+    for (const std::string& p : openToClose) {
         if (document::FileDocument* doc = m_services.documents.find(p); doc != nullptr) {
             (void)m_services.saveManager.close(*doc);
+        }
+    }
+    if (isDir) {
+        if (auto removed = m_services.fs.removeAll(canonical); !removed) {
+            notifyError(text("Cannot delete %1").arg(nativePath(canonical)), removed.error());
+            return std::unexpected(std::move(removed.error()));
+        }
+    } else {
+        if (auto removed = m_services.fs.remove(canonical); !removed) {
+            notifyError(text("Cannot delete %1").arg(nativePath(canonical)), removed.error());
+            return std::unexpected(std::move(removed.error()));
         }
     }
     notifyPathDeleted(canonical, isDir);

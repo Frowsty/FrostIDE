@@ -249,7 +249,7 @@ Result<ClangdLocation> findClangd(io::IFileSystem& fs, const ClangdSearch& searc
     return fail(ErrorCode::NotFound, std::move(message));
 }
 
-std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath) {
+std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath, ClangdOrigin origin) {
     const std::string pinnedDir = std::format("llvm-{}", pinnedLlvmVersion());
     if (!clangdPath.empty() && io::isAbsolutePath(clangdPath)) {
         if (auto normalized = io::normalizePath(clangdPath)) {
@@ -269,6 +269,11 @@ std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPat
             }
         }
     }
+    // User-configured or PATH clangd may be a different LLVM version; let it use its own
+    // built-in resource directory instead of injecting FrostIDE's pinned SDK headers.
+    if (origin == ClangdOrigin::Setting || origin == ClangdOrigin::Path) {
+        return {};
+    }
     if (const std::string llvmRoot = environment("FROST_LLVM_ROOT"); !llvmRoot.empty()) {
         if (auto found = resourceDirUnder(fs, llvmRoot)) {
             return std::move(*found);
@@ -284,8 +289,16 @@ std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPat
     return {};
 }
 
+std::string findClangResourceDir(io::IFileSystem& fs, std::string_view clangdPath) {
+    return findClangResourceDir(fs, clangdPath, ClangdOrigin::BundledFrost);
+}
+
 std::string_view defaultTrustedQueryDriver() noexcept {
-    return "**/gcc*,**/g++*,**/*-gcc*,**/*-g++*,**/clang++*,**/*-clang++*,**/c++,**/cc";
+    // Do NOT add clang-cl here: clangd's SystemIncludeExtractor queries matched drivers and
+    // injects GCC-style `-isystem <dir>` flags, which `--driver-mode=cl` misparses as input
+    // source files. Clang's built-in MSVCToolChain already resolves MSVC and Windows SDK headers.
+    return "**/gcc*,**/g++*,**/*-gcc*,**/*-g++*,**/clang++*,**/*-clang++*,**/clang.exe,**/*-clang,"
+           "**/c++,**/cc,**/cc.exe,**/icx*,**/icpx*";
 }
 
 unsigned defaultClangdJobs(unsigned hardwareThreads) noexcept { return std::clamp(hardwareThreads / 2, 1U, 8U); }
@@ -324,11 +337,30 @@ std::vector<std::string> clangdArguments(const ClangdLaunchOptions& options,
     if (options.trusted && !options.queryDriver.empty() && !hasExtraQueryDriver) {
         arguments.push_back("--query-driver=" + options.queryDriver);
     }
-    for (const std::string& extra : options.extraArguments) {
-        // Restricted mode: nothing may re-enable project config or name a driver to execute.
-        if (!options.trusted && (extra.starts_with("--query-driver") || extra.starts_with("-query-driver") ||
-                                 extra.starts_with("--enable-config") || extra.starts_with("-enable-config"))) {
-            continue;
+    for (std::size_t i = 0; i < options.extraArguments.size(); ++i) {
+        const std::string& extra = options.extraArguments[i];
+        // Restricted mode: drop LLVM @response files and nothing may re-enable project config
+        // or name a driver to execute (including two-token forms).
+        if (!options.trusted) {
+            if (extra.starts_with('@')) {
+                continue;
+            }
+            if (extra == "--query-driver" || extra == "-query-driver") {
+                if (i + 1 < options.extraArguments.size()) {
+                    ++i;
+                }
+                continue;
+            }
+            if (extra == "--enable-config" || extra == "-enable-config") {
+                if (i + 1 < options.extraArguments.size() && !options.extraArguments[i + 1].starts_with('-')) {
+                    ++i;
+                }
+                continue;
+            }
+            if (extra.starts_with("--query-driver") || extra.starts_with("-query-driver") ||
+                extra.starts_with("--enable-config") || extra.starts_with("-enable-config")) {
+                continue;
+            }
         }
         arguments.push_back(extra);
     }

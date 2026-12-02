@@ -35,13 +35,16 @@
 #include "frost/ui/toolwindows/trust_dialog.hpp"
 #include "frost/ui/workbench/file_system_view.hpp"
 #include "frost/ui/workbench/merge_view.hpp"
+#include "frost/update/manifest.hpp"
 
 #include "../../src/app/src/language_bridge.hpp"
 #include "../../src/app/src/project_properties_dialog.hpp"
 #include "workbench_rig.hpp"
+#include <QAbstractButton>
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -58,7 +61,9 @@
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QTableWidget>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -80,6 +85,19 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace frost::app {
+struct WorkbenchUpdateFixture {
+    static bool closeForOpen(Workbench& wb) { return wb.closeForOpen(); }
+    static void setRemoteBuildActive(Workbench& wb, bool active) { wb.m_remoteBuildActive = active; }
+    static void offerUpdate(Workbench& wb, std::unique_ptr<QTemporaryFile> payload,
+                            update::AuthenticatedRelease release) {
+        wb.m_verifiedUpdate = std::move(payload);
+        wb.m_verifiedRelease = std::move(release);
+        wb.applyVerifiedUpdate();
+    }
+};
+} // namespace frost::app
 
 namespace {
 
@@ -3158,6 +3176,151 @@ TEST(Workbench, ConfirmExitAsksBeforeTheIdeWindowClosesOnlyWhenEnabled) {
     EXPECT_EQ(rig.prompts.exitPrompts, 2);
     EXPECT_FALSE(rig.window->isVisible());
 }
+
+TEST(Workbench, VetoedLauncherCloseDoesNotQuitApplication) {
+    WorkDir dir("vetoed-launcher-close");
+    WorkbenchRig rig(dir);
+    rig.show();
+    ASSERT_NE(rig.workbench->launcherWindow(), nullptr);
+
+    struct VetoClose final : QObject {
+        bool eventFilter(QObject*, QEvent* event) override {
+            if (event->type() == QEvent::Close) {
+                event->ignore();
+                return true;
+            }
+            return false;
+        }
+    } vetoClose;
+    rig.window->installEventFilter(&vetoClose);
+    const QScopeGuard cleanup([&] { rig.window->removeEventFilter(&vetoClose); });
+
+    // Drive under a real QCoreApplication::exec() loop: if closedByUser falls through to
+    // QCoreApplication::quit() despite the vetoed close, exec() exits immediately with 0
+    // instead of our sentinel 42.
+    QTimer::singleShot(0, rig.workbench->launcherWindow(),
+                       [&] { emit rig.workbench->launcherWindow()->closedByUser(); });
+    QTimer::singleShot(50, QCoreApplication::instance(), [] { QCoreApplication::exit(42); });
+    EXPECT_EQ(QCoreApplication::exec(), 42);
+    EXPECT_TRUE(rig.window->isVisible());
+}
+
+TEST(Workbench, CloseForOpenBlocksOnRemoteBuildAndPreventsReentrancy) {
+    WorkDir dir("close-for-open-guards");
+    dir.write("proj/main.cpp", "int main() { return 0; }\n");
+    WorkbenchRig rig(dir);
+    rig.show();
+    ASSERT_TRUE(rig.workbench->openPath(dir.join("proj")));
+    ASSERT_TRUE(rig.workbench->hasProject());
+
+    // An active remote build must refuse closeForOpen().
+    frost::app::WorkbenchUpdateFixture::setRemoteBuildActive(*rig.workbench, true);
+    EXPECT_FALSE(frost::app::WorkbenchUpdateFixture::closeForOpen(*rig.workbench));
+    EXPECT_TRUE(rig.workbench->hasProject());
+    frost::app::WorkbenchUpdateFixture::setRemoteBuildActive(*rig.workbench, false);
+
+    // Re-entrant closeForOpen() while a close is already in progress must return false immediately.
+    rig.workbench->setProperty("_frostClosingProject", true);
+    EXPECT_FALSE(frost::app::WorkbenchUpdateFixture::closeForOpen(*rig.workbench));
+    EXPECT_TRUE(rig.workbench->hasProject());
+    rig.workbench->setProperty("_frostClosingProject", false);
+}
+
+#ifdef _WIN32
+TEST(Workbench, WindowsFallbackUpdaterScriptEnforcesStopSha256BackupGateAndTrailingPrefix) {
+    QStandardPaths::setTestModeEnabled(true);
+    const QScopeGuard restoreTestMode([] { QStandardPaths::setTestModeEnabled(false); });
+
+    class InterceptPowerShellLauncher final : public frost::io::IProcessLauncher {
+    public:
+        frost::Result<std::unique_ptr<frost::io::IProcess>> launch(const frost::io::ProcessSpec& spec) override {
+            if (frost::io::fileName(spec.executable) == "powershell.exe") {
+                for (std::size_t i = 0; i + 1 < spec.arguments.size(); ++i) {
+                    if (spec.arguments[i] == "-File") {
+                        capturedScriptPath = spec.arguments[i + 1];
+                        break;
+                    }
+                }
+                return frost::fail(frost::ErrorCode::Cancelled, "intercepted by test");
+            }
+            return frost::io::realProcessLauncher().launch(spec);
+        }
+        frost::Result<std::unique_ptr<frost::io::IAsyncProcess>>
+        launchAsync(const frost::io::ProcessSpec& spec, const frost::io::AsyncContext& context) override {
+            return frost::io::realProcessLauncher().launchAsync(spec, context);
+        }
+        std::string capturedScriptPath;
+    };
+
+    WorkDir dir("updater-fallback-script");
+    InterceptPowerShellLauncher launcher;
+    RigOptions options;
+    options.launcher = &launcher;
+    WorkbenchRig rig(dir, std::move(options));
+    rig.show();
+
+    auto payload = std::make_unique<QTemporaryFile>(QString::fromStdString(dir.join("payload-XXXXXX.zip")));
+    ASSERT_TRUE(payload->open());
+    const QByteArray dummyZip("PK\x05\x06" + QByteArray(18, '\0'));
+    ASSERT_EQ(payload->write(dummyZip), dummyZip.size());
+    payload->flush();
+    payload->close();
+
+    const QByteArray sha256 = QCryptographicHash::hash(dummyZip, QCryptographicHash::Sha256);
+    ASSERT_EQ(sha256.size(), 32);
+    frost::update::AuthenticatedRelease auth;
+    auth.release.version = "2099.1.0";
+    auth.release.build = 9999;
+    auth.release.size = static_cast<std::size_t>(dummyZip.size());
+    std::copy(sha256.begin(), sha256.end(), auth.release.digest.begin());
+    const std::string expectedHex = sha256.toHex().toStdString();
+
+    bool clickedInPlace = false;
+    bool dismissedWarning = false;
+    QTimer modalDriver;
+    modalDriver.setInterval(10);
+    QObject::connect(&modalDriver, &QTimer::timeout, rig.window.get(), [&] {
+        QWidget* modal = QApplication::activeModalWidget();
+        if (modal == nullptr || !modal->isVisible())
+            return;
+        if (!clickedInPlace) {
+            if (auto* btn = modal->findChild<QPushButton*>(QStringLiteral("installInPlaceButton"))) {
+                clickedInPlace = true;
+                btn->click();
+                return;
+            }
+        }
+        if (auto* box = qobject_cast<QMessageBox*>(modal)) {
+            dismissedWarning = true;
+            if (QAbstractButton* ok = box->button(QMessageBox::Ok)) {
+                ok->click();
+            } else {
+                box->accept();
+            }
+        }
+    });
+    modalDriver.start();
+    frost::app::WorkbenchUpdateFixture::offerUpdate(*rig.workbench, std::move(payload), std::move(auth));
+    modalDriver.stop();
+    EXPECT_TRUE(clickedInPlace);
+    EXPECT_TRUE(dismissedWarning);
+
+    ASSERT_FALSE(launcher.capturedScriptPath.empty());
+    auto script = frost::io::realFileSystem().readFile(launcher.capturedScriptPath);
+    ASSERT_TRUE(script.has_value()) << script.error().describe();
+    EXPECT_TRUE(script->starts_with("\xEF\xBB\xBF"));
+    EXPECT_NE(script->find("$ErrorActionPreference = 'Stop'"), std::string::npos);
+    EXPECT_NE(script->find(expectedHex), std::string::npos);
+    EXPECT_NE(script->find("Get-FileHash -LiteralPath $verifiedZip -Algorithm SHA256"), std::string::npos);
+    EXPECT_NE(script->find("$backupComplete = $false"), std::string::npos);
+    EXPECT_NE(script->find("$backupComplete = $true"), std::string::npos);
+    EXPECT_NE(script->find("if ($backupComplete -and"), std::string::npos);
+    EXPECT_NE(script->find("$appDirPrefix = $appDir.TrimEnd('\\', '/') + '\\'"), std::string::npos);
+    EXPECT_NE(script->find("$_.Path.StartsWith($appDirPrefix"), std::string::npos);
+    EXPECT_NE(script->find("StartTime.ToFileTimeUtc()"), std::string::npos);
+    EXPECT_NE(script->find("WaitForExit(30000)"), std::string::npos);
+}
+#endif
 
 TEST(Workbench, StartupShowsTheLauncherUnlessReopenLastProjectIsOn) {
     /* The user's design: FrostIDE starts in the stripped-down launcher (open, recent and new project),

@@ -391,4 +391,21 @@ TEST(StallWatchdog, StartRejectsBadOptions) {
     EXPECT_FALSE(StallWatchdog::start(options, std::make_unique<frost::diag::FakeThreadSampler>(), fs, clock));
 }
 
+TEST(StallWatchdog, StopWakesLongPollPeriodImmediately) {
+    frost::io::MemFs fs(frost::systemClock());
+    fs.addRoot(kWindows ? "C:\\" : "/");
+    ASSERT_TRUE(fs.createDirectories(freezesPath()).has_value());
+    StallWatchdog::Options options;
+    options.freezesDirectory = freezesPath();
+    options.pollPeriod = 10s;
+    options.debuggerPresent = [] { return false; };
+    auto watchdog =
+        StallWatchdog::start(options, std::make_unique<frost::diag::FakeThreadSampler>(), fs, frost::systemClock());
+    ASSERT_TRUE(watchdog.has_value()) << watchdog.error().describe();
+    std::this_thread::sleep_for(50ms);
+    const auto begin = std::chrono::steady_clock::now();
+    (*watchdog)->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, 1s);
+}
+
 } // namespace

@@ -90,6 +90,7 @@ struct LogBackend::Impl {
     ILogFileOpener* opener = nullptr;
     IClock::SystemTime startTime{};
 
+    mutable std::mutex loggerMutex;
     std::shared_ptr<spdlog::details::thread_pool> pool;
     std::shared_ptr<spdlog::async_logger> logger;
 
@@ -227,19 +228,34 @@ LogBackend::LogBackend(std::unique_ptr<Impl> impl) noexcept : m_impl(std::move(i
 
 LogBackend::~LogBackend() {
     // The logger first, then the pool: the pool's destructor drains the queue and joins.
-    m_impl->logger.reset();
-    m_impl->pool.reset();
+    std::shared_ptr<spdlog::async_logger> logger;
+    std::shared_ptr<spdlog::details::thread_pool> pool;
+    {
+        const std::scoped_lock lock(m_impl->loggerMutex);
+        logger = std::move(m_impl->logger);
+        pool = std::move(m_impl->pool);
+    }
+    logger.reset();
+    pool.reset();
 }
 
 void LogBackend::write(log::Level level, std::string_view category, std::string_view message) noexcept {
     try {
+        std::shared_ptr<spdlog::async_logger> logger;
+        {
+            const std::scoped_lock lock(m_impl->loggerMutex);
+            logger = m_impl->logger;
+        }
+        if (!logger) {
+            return;
+        }
         std::string payload;
         payload.reserve(category.size() + 1 + message.size());
         payload.append(category);
         payload.push_back(kCategorySeparator);
         payload.append(message);
         m_impl->submitted.fetch_add(1, std::memory_order_relaxed);
-        m_impl->logger->log(toSpdlog(level), std::string_view(payload));
+        logger->log(toSpdlog(level), std::string_view(payload));
     } catch (...) {
         m_impl->failed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -247,16 +263,28 @@ void LogBackend::write(log::Level level, std::string_view category, std::string_
 
 void LogBackend::flush() noexcept {
     try {
-        m_impl->logger->flush();
+        std::shared_ptr<spdlog::async_logger> logger;
+        {
+            const std::scoped_lock lock(m_impl->loggerMutex);
+            logger = m_impl->logger;
+        }
+        if (logger) {
+            logger->flush();
+        }
     } catch (...) { // NOLINT(bugprone-empty-catch): noexcept flush cannot recursively log a backend failure.
     }
 }
 
 bool LogBackend::flushFor(std::chrono::milliseconds deadline) noexcept {
     // Budget: B20.
+    std::shared_ptr<spdlog::details::thread_pool> pool;
+    {
+        const std::scoped_lock lock(m_impl->loggerMutex);
+        pool = m_impl->pool;
+    }
     const std::uint64_t target = m_impl->submitted.load(std::memory_order_relaxed);
     const auto done = [&] {
-        const std::uint64_t overrun = m_impl->pool ? m_impl->pool->overrun_counter() : 0;
+        const std::uint64_t overrun = pool ? pool->overrun_counter() : 0;
         return m_impl->written.load(std::memory_order_relaxed) + m_impl->failed.load(std::memory_order_relaxed) +
                    overrun >=
                target;
@@ -266,11 +294,16 @@ bool LogBackend::flushFor(std::chrono::milliseconds deadline) noexcept {
 }
 
 LogBackendStats LogBackend::stats() const noexcept {
+    std::shared_ptr<spdlog::details::thread_pool> pool;
+    {
+        const std::scoped_lock lock(m_impl->loggerMutex);
+        pool = m_impl->pool;
+    }
     LogBackendStats stats;
     stats.submitted = m_impl->submitted.load(std::memory_order_relaxed);
     stats.written = m_impl->written.load(std::memory_order_relaxed);
     stats.failed = m_impl->failed.load(std::memory_order_relaxed);
-    stats.overrun = m_impl->pool ? m_impl->pool->overrun_counter() : 0;
+    stats.overrun = pool ? pool->overrun_counter() : 0;
     stats.filesCreated = m_impl->filesCreated.load(std::memory_order_relaxed);
     return stats;
 }

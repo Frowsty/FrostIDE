@@ -100,6 +100,8 @@ struct CMakeCompileGroup {
     std::string languageStandard{};            // "17" (languageStandard.standard), or "".
     // `includes` as the command line spells them, same order (CMakeIncludeDirectory).
     std::vector<CMakeIncludeDirectory> includeDirectories{};
+    std::string sysroot{};                    // compileGroup.sysroot.path (resolved), or "".
+    std::optional<bool> languageExtensions{}; // GNU extensions (gnu++XX vs c++XX) when reported.
 
     friend bool operator==(const CMakeCompileGroup&, const CMakeCompileGroup&) = default;
 };
@@ -139,10 +141,12 @@ struct CMakeCacheEntry {
 };
 
 struct CMakeToolchain {
-    std::string language{};        // "C", "CXX".
-    std::string compilerPath{};    // Absolute, or "" when CMake did not report it.
-    std::string compilerId{};      // "MSVC", "Clang", "GNU".
-    std::string compilerVersion{}; // "19.44.35207.1".
+    std::string language{};                                // "C", "CXX", "CUDA", "OBJC", "OBJCXX".
+    std::string compilerPath{};                            // Absolute, or "" when CMake did not report it.
+    std::string compilerId{};                              // "MSVC", "Clang", "GNU".
+    std::string compilerVersion{};                         // "19.44.35207.1".
+    std::string target{};                                  // compiler.target triple, or "".
+    std::vector<std::string> implicitIncludeDirectories{}; // compiler.implicit.includeDirectories.
 
     friend bool operator==(const CMakeToolchain&, const CMakeToolchain&) = default;
 };

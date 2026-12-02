@@ -11,6 +11,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <format>
 #include <mutex>
 #include <thread>
@@ -150,6 +151,10 @@ struct StallWatchdog::Impl {
     std::thread thread;
 #ifdef _WIN32
     HANDLE timer = nullptr;
+    HANDLE stopEvent = nullptr;
+#else
+    std::mutex stopMutex;
+    std::condition_variable stopCv;
 #endif
 
     // Watchdog-thread state.
@@ -335,16 +340,23 @@ struct StallWatchdog::Impl {
 
     void sleepPollPeriod() noexcept {
 #ifdef _WIN32
-        if (timer != nullptr) {
+        if (timer != nullptr && stopEvent != nullptr) {
             LARGE_INTEGER due{};
             due.QuadPart = -static_cast<LONGLONG>(options.pollPeriod.count() / 100); // 100 ns units, relative.
             if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != FALSE) {
-                (void)WaitForSingleObject(timer, INFINITE);
+                const HANDLE handles[2]{stopEvent, timer};
+                (void)WaitForMultipleObjects(2, handles, FALSE, INFINITE);
                 return;
             }
+            const auto ms = static_cast<DWORD>(std::max<std::int64_t>(1, millis(options.pollPeriod)));
+            (void)WaitForSingleObject(stopEvent, ms);
+            return;
         }
-#endif
         std::this_thread::sleep_for(options.pollPeriod);
+#else
+        std::unique_lock lock(stopMutex);
+        stopCv.wait_for(lock, options.pollPeriod, [this] { return stopping.load(std::memory_order_acquire); });
+#endif
     }
 
     void run() noexcept {
@@ -397,13 +409,22 @@ Result<std::unique_ptr<StallWatchdog>> StallWatchdog::start(Options options, std
         if (impl->timer == nullptr) {
             return fail(ErrorCode::IoError, std::format("CreateWaitableTimerExW failed ({})", GetLastError()));
         }
+        impl->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (impl->stopEvent == nullptr) {
+            CloseHandle(impl->timer);
+            impl->timer = nullptr;
+            return fail(ErrorCode::IoError, std::format("CreateEventW failed ({})", GetLastError()));
+        }
 #endif
         Impl* raw = impl.get();
         try {
             impl->thread = std::thread([raw] { raw->run(); });
         } catch (const std::system_error& error) {
 #ifdef _WIN32
+            CloseHandle(impl->stopEvent);
+            impl->stopEvent = nullptr;
             CloseHandle(impl->timer);
+            impl->timer = nullptr;
 #endif
             return fail(ErrorCode::IoError, std::string("cannot start the watchdog thread: ") + error.what());
         }
@@ -416,6 +437,9 @@ StallWatchdog::StallWatchdog(std::unique_ptr<Impl> impl) noexcept : m_impl(std::
 StallWatchdog::~StallWatchdog() {
     stop();
 #ifdef _WIN32
+    if (m_impl->stopEvent != nullptr) {
+        CloseHandle(m_impl->stopEvent);
+    }
     if (m_impl->timer != nullptr) {
         CloseHandle(m_impl->timer);
     }
@@ -477,7 +501,21 @@ void StallWatchdog::stop() noexcept {
     if (!m_impl->thread.joinable()) {
         return;
     }
+#ifdef _WIN32
     m_impl->stopping.store(true, std::memory_order_seq_cst);
+    if (m_impl->stopEvent != nullptr) {
+        (void)SetEvent(m_impl->stopEvent);
+    }
+    if (m_impl->timer != nullptr) {
+        (void)CancelWaitableTimer(m_impl->timer);
+    }
+#else
+    {
+        const std::scoped_lock lock(m_impl->stopMutex);
+        m_impl->stopping.store(true, std::memory_order_seq_cst);
+    }
+    m_impl->stopCv.notify_all();
+#endif
     m_impl->parked.store(false, std::memory_order_seq_cst);
     m_impl->parked.notify_one();
     m_impl->thread.join();

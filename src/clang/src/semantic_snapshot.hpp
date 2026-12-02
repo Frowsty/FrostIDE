@@ -94,7 +94,105 @@ inline std::string absolute(llvm::StringRef path, llvm::StringRef directory) {
     }
     llvm::sys::path::remove_dots(value, true);
     llvm::sys::path::native(value);
+#ifdef _WIN32
+    if (value.size() >= 2 && value[1] == ':' && value[0] >= 'a' && value[0] <= 'z') {
+        value[0] = static_cast<char>(value[0] - 'a' + 'A');
+    }
+#endif
     return value.str().str();
+}
+
+struct PathLess {
+    using is_transparent = void;
+    bool operator()(llvm::StringRef a, llvm::StringRef b) const {
+#ifdef _WIN32
+        return a.compare_insensitive(b) < 0;
+#else
+        return a < b;
+#endif
+    }
+};
+
+inline bool pathEquals(llvm::StringRef a, llvm::StringRef b) {
+#ifdef _WIN32
+    return a.equals_insensitive(b);
+#else
+    return a == b;
+#endif
+}
+
+inline bool pathInside(llvm::StringRef path, llvm::StringRef root) {
+    if (root.empty())
+        return false;
+    while (root.size() > 1 && llvm::sys::path::is_separator(root.back())
+#ifdef _WIN32
+           && !(root.size() == 3 && root[1] == ':')
+#endif
+    ) {
+        root = root.drop_back();
+    }
+#ifdef _WIN32
+    if (path.equals_insensitive(root))
+        return true;
+    return path.starts_with_insensitive(root) && path.size() > root.size() &&
+           (llvm::sys::path::is_separator(root.back()) || llvm::sys::path::is_separator(path[root.size()]));
+#else
+    return path == root ||
+           (path.starts_with(root) && path.size() > root.size() &&
+            (llvm::sys::path::is_separator(root.back()) || llvm::sys::path::is_separator(path[root.size()])));
+#endif
+}
+
+enum class CompilerDriverKind { Unsupported, Cl, C, Cxx };
+
+inline bool isVersionSuffix(llvm::StringRef suffix) {
+    if (suffix.empty() || suffix.front() < '0' || suffix.front() > '9')
+        return false;
+    for (const char ch : suffix) {
+        if (!((ch >= '0' && ch <= '9') || ch == '.'))
+            return false;
+    }
+    return true;
+}
+
+inline bool matchesDriverBase(llvm::StringRef stem, llvm::StringRef base) {
+    if (stem == base)
+        return true;
+    if (stem.starts_with(base) && stem.size() > base.size() && stem[base.size()] == '-')
+        return isVersionSuffix(stem.drop_front(base.size() + 1));
+    // Cross-compiler target prefix: e.g. arm-none-eabi-g++, x86_64-w64-mingw32-gcc-14.
+    for (std::size_t pos = stem.find('-'); pos != llvm::StringRef::npos; pos = stem.find('-', pos + 1)) {
+        const llvm::StringRef prefix = stem.take_front(pos);
+        if (prefix.empty() || prefix == "ccache" || prefix == "sccache" || prefix == "distcc" || prefix == "icecc")
+            return false;
+        const llvm::StringRef tail = stem.drop_front(pos + 1);
+        if (tail == base)
+            return true;
+        if (tail.starts_with(base) && tail.size() > base.size() && tail[base.size()] == '-' &&
+            isVersionSuffix(tail.drop_front(base.size() + 1)))
+            return true;
+    }
+    return false;
+}
+
+inline CompilerDriverKind classifyCompilerDriver(llvm::StringRef rawDriver, llvm::StringRef sourceFile = {}) {
+    std::string lower = llvm::sys::path::filename(rawDriver).lower();
+    llvm::StringRef stem(lower);
+    stem.consume_back(".exe");
+    if (stem == "cl" || matchesDriverBase(stem, "clang-cl") || matchesDriverBase(stem, "icx-cl"))
+        return CompilerDriverKind::Cl;
+    if (matchesDriverBase(stem, "clang++") || matchesDriverBase(stem, "g++") || matchesDriverBase(stem, "c++") ||
+        matchesDriverBase(stem, "icpx"))
+        return CompilerDriverKind::Cxx;
+    if (matchesDriverBase(stem, "icx")) {
+        const auto ext = llvm::sys::path::extension(sourceFile);
+        if (ext.equals_insensitive(".c"))
+            return CompilerDriverKind::C;
+        return CompilerDriverKind::Cxx;
+    }
+    if (matchesDriverBase(stem, "clang") || matchesDriverBase(stem, "gcc") || matchesDriverBase(stem, "cc"))
+        return CompilerDriverKind::C;
+    return CompilerDriverKind::Unsupported;
 }
 
 class Diagnostics final : public clang::DiagnosticConsumer {
@@ -189,7 +287,7 @@ public:
         return result;
     }
     std::string inputPath(llvm::StringRef path) { return keyFor(path); }
-    std::map<std::string, FrozenInput> inputs;
+    std::map<std::string, FrozenInput, PathLess> inputs;
     std::string error;
     bool frozen = false;
 
@@ -282,7 +380,8 @@ public:
         }
         const auto content = (*buffer)->getBuffer();
         const auto extension = llvm::sys::path::extension(key);
-        if (content.starts_with("CPCH") || extension == ".pch" || extension == ".gch" || extension == ".pcm") {
+        if (content.starts_with("CPCH") || extension.equals_insensitive(".pch") ||
+            extension.equals_insensitive(".gch") || extension.equals_insensitive(".pcm")) {
             error = "precompiled dependencies are unsupported";
             return std::make_error_code(std::errc::operation_not_supported);
         }
@@ -298,12 +397,13 @@ private:
     std::size_t m_singleFileLimit;
     std::size_t m_bytes = 0;
     std::size_t m_namespaceBytes = 0;
-    std::map<std::string, llvm::ErrorOr<llvm::vfs::Status>> m_status;
-    std::map<std::string, std::pair<std::error_code, std::string>> m_realPaths;
+    std::map<std::string, llvm::ErrorOr<llvm::vfs::Status>, PathLess> m_status;
+    std::map<std::string, std::pair<std::error_code, std::string>, PathLess> m_realPaths;
 
 protected:
     std::string keyFor(const llvm::Twine& path) {
         // Keep lookup spelling: collapsing symlink/.. could merge distinct native observations.
+        // PathLess makes Windows lookups case-insensitive without altering preserved display casing.
         llvm::SmallString<256> value(path.str());
         auto cwd = getCurrentWorkingDirectory();
         if (!llvm::sys::path::is_absolute(value) && cwd) {
@@ -312,6 +412,11 @@ protected:
             value = std::move(joined);
         }
         llvm::sys::path::native(value);
+#ifdef _WIN32
+        if (value.size() >= 2 && value[1] == ':' && value[0] >= 'a' && value[0] <= 'z') {
+            value[0] = static_cast<char>(value[0] - 'a' + 'A');
+        }
+#endif
         return value.str().str();
     }
 };

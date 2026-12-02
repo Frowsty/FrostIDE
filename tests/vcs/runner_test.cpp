@@ -10,6 +10,7 @@
 #include "frost/io/process.hpp"
 #include "frost/io/scripted_process_launcher.hpp"
 #include "frost/vcs/git_locator.hpp"
+#include "frost/vcs/git_repository.hpp"
 #include "frost/vcs/git_runner.hpp"
 #include "frost/vcs/git_service.hpp"
 
@@ -209,10 +210,57 @@ TEST(GitRunnerSpec, RestrictedModeTurnsHooksAndFsmonitorOff) {
     defaults.trusted = false;
     const GitRunner fallback(frost::io::realProcessLauncher(), exeIn("git"), defaults);
     const frost::io::ProcessSpec other = fallback.processSpec(invocation);
-    const bool hasHooksPath = std::ranges::any_of(other.arguments, [](const std::string& argument) {
-        return argument.starts_with("core.hooksPath=") && argument.size() > std::string_view("core.hooksPath=").size();
-    });
-    EXPECT_TRUE(hasHooksPath);
+    const std::string expectedNullHooks = kWindows ? "core.hooksPath=NUL" : "core.hooksPath=/dev/null";
+    EXPECT_NE(std::ranges::find(other.arguments, expectedNullHooks), other.arguments.end());
+    EXPECT_TRUE(std::ranges::none_of(other.arguments, [](const std::string& argument) {
+        return argument.find("frost-git-no-hooks") != std::string::npos;
+    }));
+    for (const std::string_view hardened :
+         {"core.fsmonitor=false", "log.showSignature=false", "gpg.program=", "gpg.openpgp.program=",
+          "gpg.x509.program=", "gpg.ssh.program=", "diff.external=", "core.sshCommand=false",
+          "core.askPass=", "credential.helper=", "core.gitProxy=", "protocol.ext.allow=never"}) {
+        EXPECT_NE(std::ranges::find(other.arguments, hardened), other.arguments.end()) << hardened;
+    }
+}
+
+TEST(GitRunnerSpec, UntrustedRepositoryBlocksBlameAndRejectsOptionInjection) {
+    frost::io::ScriptedProcessLauncher launcher;
+    MemFs fs(frost::systemClock());
+    GitRunnerOptions restrictedOptions;
+    restrictedOptions.trusted = false;
+    const GitRunner restricted(launcher, exeIn("git"), restrictedOptions);
+    const GitRepository untrustedRepo(restricted, fs, RepositoryInfo{dir("repo"), dir("repo/.git"), {}});
+
+    // Blame must require workspace trust because git blame can execute repository filters.
+    const auto blamed = untrustedRepo.blame("src/main.cpp");
+    ASSERT_FALSE(blamed.has_value());
+    EXPECT_EQ(blamed.error().code(), ErrorCode::Untrusted);
+    EXPECT_TRUE(launcher.launches().empty());
+
+    // Leading '-' in branchFilter or commitHash must be rejected before invoking git.
+    const auto badBranch = untrustedRepo.log(10, "--ext-diff");
+    ASSERT_FALSE(badBranch.has_value());
+    EXPECT_EQ(badBranch.error().code(), ErrorCode::InvalidArgument);
+    const auto badCommit = untrustedRepo.commitFiles("--output=/tmp/pwn");
+    ASSERT_FALSE(badCommit.has_value());
+    EXPECT_EQ(badCommit.error().code(), ErrorCode::InvalidArgument);
+    EXPECT_TRUE(launcher.launches().empty());
+
+    // Valid log/show invocations must disable textconv/ext-diff and separate revisions with '--'.
+    launcher.expect(frost::io::ScriptedProcess{.stdoutBytes = ""});
+    launcher.expect(frost::io::ScriptedProcess{.stdoutBytes = ""});
+    ASSERT_TRUE(untrustedRepo.log(5, "main").has_value());
+    ASSERT_TRUE(untrustedRepo.commitFiles("abc1234").has_value());
+    const auto launches = launcher.launches();
+    ASSERT_EQ(launches.size(), 2U);
+    const auto& logArgs = launches[0].spec.arguments;
+    EXPECT_NE(std::ranges::find(logArgs, "--no-textconv"), logArgs.end());
+    EXPECT_NE(std::ranges::find(logArgs, "--no-ext-diff"), logArgs.end());
+    EXPECT_EQ(logArgs.back(), "--");
+    const auto& showArgs = launches[1].spec.arguments;
+    EXPECT_NE(std::ranges::find(showArgs, "--no-textconv"), showArgs.end());
+    EXPECT_NE(std::ranges::find(showArgs, "--no-ext-diff"), showArgs.end());
+    EXPECT_EQ(showArgs.back(), "--");
 }
 
 } // namespace

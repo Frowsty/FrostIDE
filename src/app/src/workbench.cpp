@@ -15,6 +15,7 @@
 #include "frost/core/assert.hpp"
 #include "frost/core/build_info.hpp"
 #include "frost/core/log.hpp"
+#include "frost/diag/fatal_handlers.hpp"
 #include "frost/input/keymap.hpp"
 #include "frost/input/simulated_keyboard.hpp"
 #include "frost/io/path.hpp"
@@ -124,8 +125,11 @@ QString typedText(const QKeyEvent& event) {
 Workbench::Workbench(WorkbenchServices services, WorkbenchOptions options, QObject* parent)
     : QObject(parent), m_services(services), m_options(std::move(options)), m_shellSettings(services.settings),
       m_keymapSettings(services.settings), m_appearanceSettings(services.settings) {
-    m_pool = std::make_unique<sched::ThreadPool>(
-        sched::ThreadPoolOptions{.workerCount = m_options.workers != 0 ? m_options.workers : 2U});
+    const unsigned defaultWorkers = std::max(4U, std::min(8U, std::thread::hardware_concurrency()));
+    sched::ThreadPoolOptions poolOptions;
+    poolOptions.workerCount = m_options.workers != 0 ? m_options.workers : defaultWorkers;
+    poolOptions.onThreadStart = [] { diag::installThreadFatalHandlers(); };
+    m_pool = std::make_unique<sched::ThreadPool>(std::move(poolOptions));
     m_commandsRetirement = std::make_shared<lang::GeneratedCommandsRetirement>(*m_pool);
     m_engineTestsRetirements = std::make_shared<EngineTestsRetirementBatch>();
     m_engineDumpWork = std::make_shared<EngineDumpWorkBatch>();

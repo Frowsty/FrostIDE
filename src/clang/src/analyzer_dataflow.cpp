@@ -130,11 +130,29 @@ void function(AnalyzerResults& output, const clang::FunctionDecl& declaration) {
             }
         }
     }
+    // Track blocks reachable structurally (including branches pruned by constant conditions
+    // via PruneTriviallyFalseEdges or dataflow path refinement) so constant-flag guards such as
+    // `if (kDebugMode)` do not trigger false frost-unreachable diagnostics.
+    std::vector<bool> structurallyReachable(graph->getNumBlockIDs(), false);
+    std::deque<const clang::CFGBlock*> structuralWork{&graph->getEntry()};
+    structurallyReachable[graph->getEntry().getBlockID()] = true;
+    while (!structuralWork.empty()) {
+        const auto* block = structuralWork.front();
+        structuralWork.pop_front();
+        for (const auto& adjacent : block->succs()) {
+            for (const auto* target : {adjacent.getReachableBlock(), adjacent.getPossiblyUnreachableBlock()}) {
+                if (target && !structurallyReachable[target->getBlockID()]) {
+                    structurallyReachable[target->getBlockID()] = true;
+                    structuralWork.push_back(target);
+                }
+            }
+        }
+    }
     for (const auto* block : *graph) {
         if (incoming[block->getBlockID()]) {
             auto state = *incoming[block->getBlockID()];
             flow.transfer(*block, state, true);
-        } else
+        } else if (!structurallyReachable[block->getBlockID()])
             for (const auto& element : *block)
                 if (auto statement = element.getAs<clang::CFGStmt>();
                     statement && explicitStatement(statement->getStmt()))

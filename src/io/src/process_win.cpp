@@ -460,7 +460,8 @@ public:
     WindowsProcess(UniqueHandle process, UniqueHandle job, ProcessId pid, UniqueHandle in, UniqueHandle out,
                    UniqueHandle err)
         : m_process(std::move(process)), m_job(std::move(job)), m_pid(pid), m_in(std::move(in)), m_out(std::move(out)),
-          m_err(std::move(err)), m_abandon(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+          m_err(std::move(err)), m_abandon(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          m_abandonStdin(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
     // Members close in reverse order: the abandon event and the pipes first, then the job (which
     // ends the tree when killOnClose was set and releaseContainer() was not called), then the
@@ -473,10 +474,23 @@ public:
         if (!m_in.pipe.valid()) {
             return fail(ErrorCode::InvalidArgument, "stdin is not an open pipe");
         }
+        const HANDLE abandon = m_abandonStdin.get();
+        const auto abandoned = [abandon] {
+            return abandon != nullptr && WaitForSingleObject(abandon, 0) == WAIT_OBJECT_0;
+        };
+        if (abandoned()) {
+            return fail(ErrorCode::Cancelled, "writeStdin: stdin was abandoned");
+        }
         while (!bytes.empty()) {
+            if (abandoned()) {
+                return fail(ErrorCode::Cancelled, "writeStdin: stdin was abandoned");
+            }
             const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size(), kPipeBufferBytes));
-            auto done = blockingIo(m_in, /*read=*/false, const_cast<char*>(bytes.data()), chunk);
+            auto done = blockingIo(m_in, /*read=*/false, const_cast<char*>(bytes.data()), chunk, abandon);
             if (!done) {
+                if (done.error() == ERROR_OPERATION_ABORTED && abandoned()) {
+                    return fail(ErrorCode::Cancelled, "writeStdin: stdin was abandoned");
+                }
                 if (isEndOfPipe(done.error())) {
                     return fail(ErrorCode::IoError, "writeStdin: the child closed its stdin");
                 }
@@ -612,6 +626,12 @@ public:
         }
     }
 
+    void abandonStdin() noexcept override {
+        if (m_abandonStdin.valid()) {
+            SetEvent(m_abandonStdin.get());
+        }
+    }
+
 private:
     // A parent-side pipe end with the event its overlapped operations signal.
     struct Stream {
@@ -639,7 +659,7 @@ private:
     }
 
     // One overlapped ReadFile/WriteFile, waited for to completion. Returns the byte count or
-    // the Win32 error code. A signalled `abandon` event (reads only) cancels the operation,
+    // the Win32 error code. A signalled `abandon` event cancels the operation,
     // which then fails with ERROR_OPERATION_ABORTED unless it had completed already.
     static std::expected<DWORD, DWORD> blockingIo(Stream& stream, bool read, char* data, DWORD size,
                                                   HANDLE abandon = nullptr) noexcept {
@@ -711,7 +731,8 @@ private:
     Stream m_in;
     Stream m_out;
     Stream m_err;
-    UniqueHandle m_abandon; // Manual-reset; set by abandonOutput(), never reset.
+    UniqueHandle m_abandon;      // Manual-reset; set by abandonOutput(), never reset.
+    UniqueHandle m_abandonStdin; // Manual-reset; set by abandonStdin(), never reset.
 };
 
 /*

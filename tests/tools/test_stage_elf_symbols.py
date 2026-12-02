@@ -43,13 +43,15 @@ class StageElfSymbolsTest(TempDirTestCase):
 
     def test_release_elf_recovers_offline_source_line(self) -> None:
         helper = self.stage / "helper"
-        self.compile(helper, "-g0")
-        helper_bytes = helper.read_bytes()
+        self.compile(helper, "-g")
+        helper_original = helper.read_bytes()
         original_bytes = self.original.read_bytes()
         build_id, _ = inspect(self.tools / "llvm-readelf", self.elf)
+        helper_build_id, _ = inspect(self.tools / "llvm-readelf", helper)
         split_stage(self.stage, self.archive, self.tools, [self.elf.name, helper.name])
         self.assertEqual(inspect(self.tools / "llvm-readelf", self.elf), (build_id, False))
-        self.assertEqual(helper.read_bytes(), helper_bytes)
+        self.assertEqual(inspect(self.tools / "llvm-readelf", helper), (helper_build_id, False))
+        self.assertNotEqual(helper.read_bytes(), helper_original)
         self.assertEqual(self.original.read_bytes(), original_bytes)
         self.assertNotEqual(self.elf.read_bytes(), original_bytes)
         subprocess.run([self.elf], check=True)
@@ -57,7 +59,8 @@ class StageElfSymbolsTest(TempDirTestCase):
         cache = self.tmp / "symbols"
         cache.mkdir()
         unpack_symbol_archive(self.archive, cache)
-        self.assertEqual(sorted(path.name for path in cache.iterdir()), ["frost.bin", "frost.bin.debug"])
+        self.assertEqual(sorted(path.name for path in cache.iterdir()),
+                         ["frost.bin", "frost.bin.debug", "helper", "helper.debug"])
         names = subprocess.check_output([self.tools / "llvm-nm", "--defined-only", self.elf], text=True)
         address = next(line.split()[0] for line in names.splitlines() if line.endswith(" T fixture"))
         module = Module(str(self.elf), 0, self.elf.stat().st_size, Identity("gnu-build-id", build_id=build_id), "report")
@@ -67,6 +70,17 @@ class StageElfSymbolsTest(TempDirTestCase):
         self.assertEqual(frame.function, "fixture")
         self.assertEqual(Path(frame.symbols[0].file), self.source)
         self.assertEqual(frame.symbols[0].line, 1)
+
+    def test_missing_debug_sections_in_any_required_image_fails_without_modifying_stage(self) -> None:
+        helper = self.stage / "frost-clang"
+        self.compile(helper, "-g0")
+        elf_bytes = self.elf.read_bytes()
+        helper_bytes = helper.read_bytes()
+        with self.assertRaisesRegex(ValueError, "has no debug sections: frost-clang"):
+            split_stage(self.stage, self.archive, self.tools, [self.elf.name, helper.name])
+        self.assertEqual(self.elf.read_bytes(), elf_bytes)
+        self.assertEqual(helper.read_bytes(), helper_bytes)
+        self.assertFalse(self.archive.exists())
 
     def test_archive_publication_failure_restores_stage_and_old_archive(self) -> None:
         self.archive.write_bytes(b"previous archive")
@@ -89,7 +103,7 @@ class StageElfSymbolsTest(TempDirTestCase):
         self.compile(self.elf, "-g0")
         original_bytes = self.elf.read_bytes()
         self.archive.write_bytes(b"previous archive")
-        with self.assertRaisesRegex(ValueError, "no staged FrostIDE ELF images contain debug sections"):
+        with self.assertRaisesRegex(ValueError, "has no debug sections"):
             split_stage(self.stage, self.archive, self.tools, [self.elf.name], replace=True)
         self.assertEqual(self.elf.read_bytes(), original_bytes)
         self.assertEqual(self.archive.read_bytes(), b"previous archive")

@@ -30,6 +30,7 @@ namespace {
 
 constexpr int kBalloonWidth = 340;
 constexpr int kBalloonMargin = 12;
+constexpr std::size_t kMaxVisibleBalloons = 5;
 
 std::string_view kindIcon(NotificationKind kind) noexcept {
     switch (kind) {
@@ -68,6 +69,19 @@ std::uint64_t NotificationCenter::notify(Notification notification) {
     }
     const NotificationEntry& added = m_log.back();
     if (m_host != nullptr) {
+        std::erase_if(m_balloons, [](const QPointer<NotificationBalloon>& b) { return b == nullptr; });
+        while (m_balloons.size() >= kMaxVisibleBalloons) {
+            auto victim = std::ranges::find_if(
+                m_balloons, [](const QPointer<NotificationBalloon>& b) { return b != nullptr && !b->sticky(); });
+            if (victim == m_balloons.end()) {
+                victim = m_balloons.begin();
+            }
+            if (NotificationBalloon* old = victim->data()) {
+                old->hide();
+                old->deleteLater();
+            }
+            m_balloons.erase(victim);
+        }
         auto* balloon = new NotificationBalloon(added, m_host);
         connect(balloon, &NotificationBalloon::dismissed, this, &NotificationCenter::removeBalloon);
         m_balloons.emplace_back(balloon);

@@ -211,4 +211,43 @@ TEST_F(Analyzer, UnsupportedPointerMutationOptionalSwapConstructorAndLambdaEscap
     }
 }
 
+TEST_F(Analyzer, ConstantConditionBranchesDoNotTriggerFalseUnreachable) {
+    for (const auto& source : std::vector<std::string>{
+             "constexpr bool kDebug = false;\nint f(){if(kDebug){return 1;}return 0;}\n",
+             "int f(){if(false){return 1;}return 0;}\n", "int f(){int* p=nullptr;if(p){return *p;}return 0;}\n"}) {
+        auto value = run(source, "frost-unreachable");
+        ASSERT_EQ(value.stringAt("status"), "ready") << value.dump();
+        EXPECT_TRUE(value.find("findings")->items().empty()) << source << "\n" << value.dump();
+    }
+    auto trulyUnreachable = run("int f(){return 1;return 2;}\n", "frost-unreachable");
+    ASSERT_EQ(trulyUnreachable.stringAt("status"), "ready");
+    EXPECT_FALSE(trulyUnreachable.find("findings")->items().empty());
+}
+
+TEST_F(Analyzer, ScopedResponseFilesAndPchSwitchesAreHandledSafely) {
+    auto& fs = frost::io::realFileSystem();
+    const std::string rspPath = scratch.join("flags.rsp");
+    ASSERT_TRUE(fs.writeFileAtomic(rspPath, "-DFROM_RSP=1\n").has_value());
+    auto ok = run("#ifndef FROM_RSP\n#error missing macro\n#endif\nint f(){return 0;}\n", "frost-null-dereference",
+                  "--analyze-unit", Json::array(), {"@" + rspPath});
+    EXPECT_EQ(ok.stringAt("status"), "ready") << ok.dump();
+
+    auto escaped =
+        run("int f(){return 0;}\n", "frost-null-dereference", "--analyze-unit", Json::array(), {"@../outside.rsp"}, 1);
+    EXPECT_NE(escaped.stringAt("status"), "ready");
+
+    const std::string pchHeader = scratch.join("pch.hpp");
+    ASSERT_TRUE(fs.writeFileAtomic(pchHeader, "constexpr int kFromPch = 7;\n").has_value());
+#ifdef _WIN32
+    auto pchOk =
+        run("int f(){return kFromPch;}\n", "frost-null-dereference", "--analyze-unit", Json::array(),
+            {"/Yu" + pchHeader, "/sourceDependencies", scratch.join("deps.json"), "/ifcOutput", scratch.join("ifc")});
+    EXPECT_EQ(pchOk.stringAt("status"), "ready") << pchOk.dump();
+#else
+    auto pchOk = run("int f(){return kFromPch;}\n", "frost-null-dereference", "--analyze-unit", Json::array(),
+                     {"-include-pch", pchHeader + ".pch"});
+    EXPECT_EQ(pchOk.stringAt("status"), "ready") << pchOk.dump();
+#endif
+}
+
 } // namespace

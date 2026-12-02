@@ -78,7 +78,7 @@ bool acceptable(const SearchProgram& program, const Snapshot& text, ByteRange ra
  */
 template<class Visit>
 // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): one mutable visitor is invoked repeatedly as an lvalue.
-void bytesForward(const Snapshot& text, ByteOffset from, std::string_view needle, Visit&& visit) noexcept {
+void bytesForward(const Snapshot& text, ByteOffset from, std::string_view needle, Visit&& visit) {
     const std::size_t n = needle.size();
     std::uint64_t allowed = from.value();
     std::string carry; // Up to n - 1 bytes that end where the current chunk starts.
@@ -143,7 +143,7 @@ void bytesForward(const Snapshot& text, ByteOffset from, std::string_view needle
  */
 template<class Visit>
 // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): one mutable visitor is invoked repeatedly as an lvalue.
-void bytesBackward(const Snapshot& text, ByteOffset before, std::string_view needle, Visit&& visit) noexcept {
+void bytesBackward(const Snapshot& text, ByteOffset before, std::string_view needle, Visit&& visit) {
     const std::size_t n = needle.size();
     std::string carry; // Up to n - 1 bytes that start where the current chunk ends.
     std::string window;
@@ -190,7 +190,7 @@ void bytesBackward(const Snapshot& text, ByteOffset before, std::string_view nee
 template<class Visit>
 Next scanSubject(const SearchProgram& program, std::string_view subject, ByteOffset subjectStart, std::size_t from,
                  // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): the match visitor is reused as an lvalue.
-                 std::size_t limit, std::vector<absl::string_view>& groups, Visit&& visit) noexcept {
+                 std::size_t limit, std::vector<absl::string_view>& groups, Visit&& visit) {
     std::size_t pos = from;
     while (pos <= limit) {
         if (!program.re->Match(absl::string_view(subject.data(), subject.size()), pos, limit, RE2::UNANCHORED,
@@ -211,7 +211,7 @@ Next scanSubject(const SearchProgram& program, std::string_view subject, ByteOff
 // Visits the matches that start at or after `from`, in order (Lines and Whole modes).
 template<class Visit>
 // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): the same visitor is reused across subject lines as an lvalue.
-void regexForward(const SearchProgram& program, const Snapshot& text, ByteOffset from, Visit&& visit) noexcept {
+void regexForward(const SearchProgram& program, const Snapshot& text, ByteOffset from, Visit&& visit) {
     std::vector<absl::string_view> groups(static_cast<std::size_t>(program.re->NumberOfCapturingGroups() + 1));
     if (program.mode == Mode::Whole) {
         const std::string whole = text.text();
@@ -234,7 +234,7 @@ void regexForward(const SearchProgram& program, const Snapshot& text, ByteOffset
 }
 
 // The last acceptable non-empty match that ends at or before `before` (Lines and Whole modes).
-std::optional<ByteRange> regexBackward(const SearchProgram& program, const Snapshot& text, ByteOffset before) noexcept {
+std::optional<ByteRange> regexBackward(const SearchProgram& program, const Snapshot& text, ByteOffset before) {
     std::vector<absl::string_view> groups(static_cast<std::size_t>(program.re->NumberOfCapturingGroups() + 1));
     std::optional<ByteRange> last;
     const auto keep = [&](ByteRange range, std::span<absl::string_view>) {
@@ -249,9 +249,13 @@ std::optional<ByteRange> regexBackward(const SearchProgram& program, const Snaps
         scanSubject(program, whole, ByteOffset{0}, 0, static_cast<std::size_t>(before.value()), groups, keep);
         return last;
     }
+    std::string buffer;
     for (std::uint32_t l = text.lineAt(before).value() + 1; l-- > 0;) {
         const LineInfo line = *text.lineInfo(LineIndex{l});
-        const std::string buffer = text.text(line.content);
+        buffer.clear();
+        for (const std::string_view chunk : text.chunks(line.content)) {
+            buffer.append(chunk.data(), chunk.size());
+        }
         const std::size_t limit = static_cast<std::size_t>(
             std::min(line.content.end, std::max(before, line.content.begin)) - line.content.begin);
         scanSubject(program, buffer, line.content.begin, 0, limit, groups, keep);
@@ -276,7 +280,9 @@ std::string expand(std::string_view replacement, std::span<const absl::string_vi
                 continue;
             }
             if (d == '&') {
-                out.append(groups[0].data(), groups[0].size());
+                if (!groups[0].empty()) {
+                    out.append(groups[0].data(), groups[0].size());
+                }
                 ++i;
                 continue;
             }
@@ -290,7 +296,7 @@ std::string expand(std::string_view replacement, std::span<const absl::string_vi
                         ++next;
                     }
                 }
-                if (group < groups.size()) {
+                if (group < groups.size() && !groups[group].empty()) {
                     out.append(groups[group].data(), groups[group].size());
                 }
                 i = next - 1;
@@ -311,7 +317,8 @@ std::string expand(std::string_view replacement, std::span<const absl::string_vi
     return out;
 }
 
-// True when a regex can match a line break: a literal break, or \n or \r.
+// True when a pattern can match across a line break (literal break, \n, \r, \s, \v, \f, \W, \D,
+// \x0a/\x0d/\u000a/\u000d, negated classes [^...], or inline dotall (?s)).
 bool mentionsLineBreak(std::string_view pattern, bool regex) noexcept {
     if (pattern.find_first_of("\r\n") != std::string_view::npos) {
         return true;
@@ -319,12 +326,60 @@ bool mentionsLineBreak(std::string_view pattern, bool regex) noexcept {
     if (!regex) {
         return false;
     }
-    for (std::size_t i = 0; i + 1 < pattern.size(); ++i) {
-        if (pattern[i] == '\\') {
-            if (pattern[i + 1] == 'n' || pattern[i + 1] == 'r') {
+    const auto lowerHex = [](char ch) noexcept {
+        return (ch >= 'A' && ch <= 'F') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    };
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            if (i + 1 >= pattern.size()) {
+                break;
+            }
+            const char next = pattern[i + 1];
+            if (next == 'n' || next == 'r' || next == 's' || next == 'v' || next == 'f' || next == 'W' || next == 'D') {
+                return true;
+            }
+            if (next == 'x') {
+                if (i + 3 < pattern.size() && pattern[i + 2] == '0' &&
+                    (lowerHex(pattern[i + 3]) == 'a' || lowerHex(pattern[i + 3]) == 'd')) {
+                    return true;
+                }
+                if (i + 2 < pattern.size() && pattern[i + 2] == '{') {
+                    const std::size_t close = pattern.find('}', i + 3);
+                    if (close != std::string_view::npos) {
+                        std::string_view hex = pattern.substr(i + 3, close - (i + 3));
+                        while (hex.size() > 1 && hex.front() == '0') {
+                            hex.remove_prefix(1);
+                        }
+                        if (hex.size() == 1 && (lowerHex(hex[0]) == 'a' || lowerHex(hex[0]) == 'd')) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (next == 'u' && i + 5 < pattern.size() && pattern[i + 2] == '0' && pattern[i + 3] == '0' &&
+                pattern[i + 4] == '0' && (lowerHex(pattern[i + 5]) == 'a' || lowerHex(pattern[i + 5]) == 'd')) {
                 return true;
             }
             ++i; // Skip the escaped character ("\\n" is a backslash and an n).
+            continue;
+        }
+        if (c == '[' && i + 1 < pattern.size() && pattern[i + 1] == '^') {
+            return true;
+        }
+        if (c == '(' && i + 2 < pattern.size() && pattern[i + 1] == '?') {
+            for (std::size_t j = i + 2; j < pattern.size(); ++j) {
+                const char flag = pattern[j];
+                if (flag == 's') {
+                    return true;
+                }
+                if (flag == '-' || flag == ')' || flag == ':') {
+                    break;
+                }
+                if (flag != 'i' && flag != 'm' && flag != 'U') {
+                    break;
+                }
+            }
         }
     }
     return false;
@@ -332,7 +387,7 @@ bool mentionsLineBreak(std::string_view pattern, bool regex) noexcept {
 
 // Runs `program` anchored on exactly `range`, filling `groups`; false when it does not match there.
 bool matchExactly(const SearchProgram& program, const Snapshot& text, ByteRange range,
-                  std::vector<absl::string_view>& groups, std::string& buffer) noexcept {
+                  std::vector<absl::string_view>& groups, std::string& buffer) {
     std::size_t begin = 0;
     if (program.mode == Mode::Whole) {
         buffer = text.text();
@@ -356,32 +411,37 @@ SearchPattern::SearchPattern(std::shared_ptr<const detail::SearchProgram> progra
     : m_program(std::move(program)) {}
 
 Result<SearchPattern> SearchPattern::compile(std::string_view pattern, SearchOptions options) noexcept {
-    if (pattern.empty()) {
-        return fail(ErrorCode::InvalidArgument, "the search pattern is empty");
-    }
-    if (io::validUtf8Prefix(pattern) != pattern.size()) {
-        return fail(ErrorCode::InvalidArgument, "the search pattern is not valid UTF-8");
-    }
-    auto program = std::make_shared<detail::SearchProgram>();
-    program->pattern = std::string(pattern);
-    program->options = options;
-    const bool multiline = mentionsLineBreak(pattern, options.regex);
-    if (!options.regex && options.caseSensitive) {
-        program->mode = Mode::Bytes;
+    try {
+        if (pattern.empty()) {
+            return fail(ErrorCode::InvalidArgument, "the search pattern is empty");
+        }
+        if (io::validUtf8Prefix(pattern) != pattern.size()) {
+            return fail(ErrorCode::InvalidArgument, "the search pattern is not valid UTF-8");
+        }
+        auto program = std::make_shared<detail::SearchProgram>();
+        program->pattern = std::string(pattern);
+        program->options = options;
+        const bool multiline = mentionsLineBreak(pattern, options.regex);
+        if (!options.regex && options.caseSensitive) {
+            program->mode = Mode::Bytes;
+            return SearchPattern(std::move(program));
+        }
+        program->mode = multiline ? Mode::Whole : Mode::Lines;
+        RE2::Options re2Options;
+        re2Options.set_encoding(RE2::Options::EncodingUTF8);
+        re2Options.set_case_sensitive(options.caseSensitive);
+        re2Options.set_literal(!options.regex);
+        re2Options.set_log_errors(false);
+        const std::string source = options.regex && multiline ? "(?m)" + program->pattern : program->pattern;
+        program->re = std::make_unique<RE2>(source, re2Options);
+        if (!program->re->ok()) {
+            return fail(ErrorCode::InvalidArgument,
+                        std::format("invalid regular expression: {}", program->re->error()));
+        }
         return SearchPattern(std::move(program));
+    } catch (...) {
+        return fail(ErrorCode::Internal);
     }
-    program->mode = multiline ? Mode::Whole : Mode::Lines;
-    RE2::Options re2Options;
-    re2Options.set_encoding(RE2::Options::EncodingUTF8);
-    re2Options.set_case_sensitive(options.caseSensitive);
-    re2Options.set_literal(!options.regex);
-    re2Options.set_log_errors(false);
-    const std::string source = options.regex && multiline ? "(?m)" + program->pattern : program->pattern;
-    program->re = std::make_unique<RE2>(source, re2Options);
-    if (!program->re->ok()) {
-        return fail(ErrorCode::InvalidArgument, std::format("invalid regular expression: {}", program->re->error()));
-    }
-    return SearchPattern(std::move(program));
 }
 
 const std::string& SearchPattern::pattern() const noexcept { return m_program->pattern; }
@@ -389,122 +449,147 @@ const std::string& SearchPattern::pattern() const noexcept { return m_program->p
 SearchOptions SearchPattern::options() const noexcept { return m_program->options; }
 
 std::optional<ByteRange> SearchPattern::findNext(const Snapshot& text, ByteOffset from) const noexcept {
-    const SearchProgram& program = *m_program;
-    from = text.clip(from);
-    std::optional<ByteRange> found;
-    if (program.mode == Mode::Bytes) {
-        const std::uint64_t n = program.pattern.size();
-        bytesForward(text, from, program.pattern, [&](std::uint64_t start) -> std::optional<std::uint64_t> {
-            const ByteRange range{ByteOffset{start}, ByteOffset{start + n}};
-            if (!acceptable(program, text, range)) {
-                return start + 1;
+    try {
+        const SearchProgram& program = *m_program;
+        from = text.clip(from);
+        std::optional<ByteRange> found;
+        if (program.mode == Mode::Bytes) {
+            const std::uint64_t n = program.pattern.size();
+            bytesForward(text, from, program.pattern, [&](std::uint64_t start) -> std::optional<std::uint64_t> {
+                const ByteRange range{ByteOffset{start}, ByteOffset{start + n}};
+                if (!acceptable(program, text, range)) {
+                    return start + 1;
+                }
+                found = range;
+                return std::nullopt;
+            });
+            return found;
+        }
+        regexForward(program, text, from, [&](ByteRange range, std::span<absl::string_view>) {
+            if (range.empty() || !acceptable(program, text, range)) {
+                return Next::Inside;
             }
             found = range;
-            return std::nullopt;
+            return Next::Stop;
         });
         return found;
+    } catch (...) {
+        return std::nullopt;
     }
-    regexForward(program, text, from, [&](ByteRange range, std::span<absl::string_view>) {
-        if (range.empty() || !acceptable(program, text, range)) {
-            return Next::Inside;
-        }
-        found = range;
-        return Next::Stop;
-    });
-    return found;
 }
 
 std::optional<ByteRange> SearchPattern::findPrevious(const Snapshot& text, ByteOffset before) const noexcept {
-    const SearchProgram& program = *m_program;
-    before = text.clip(before);
-    if (program.mode != Mode::Bytes) {
-        return regexBackward(program, text, before);
-    }
-    const std::uint64_t n = program.pattern.size();
-    std::optional<ByteRange> found;
-    bytesBackward(text, before, program.pattern, [&](std::uint64_t start) {
-        const ByteRange range{ByteOffset{start}, ByteOffset{start + n}};
-        if (!acceptable(program, text, range)) {
-            return true;
+    try {
+        const SearchProgram& program = *m_program;
+        before = text.clip(before);
+        if (program.mode != Mode::Bytes) {
+            return regexBackward(program, text, before);
         }
-        found = range;
-        return false;
-    });
-    return found;
+        const std::uint64_t n = program.pattern.size();
+        std::optional<ByteRange> found;
+        bytesBackward(text, before, program.pattern, [&](std::uint64_t start) {
+            const ByteRange range{ByteOffset{start}, ByteOffset{start + n}};
+            if (!acceptable(program, text, range)) {
+                return true;
+            }
+            found = range;
+            return false;
+        });
+        return found;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::vector<ByteRange> SearchPattern::findAll(const Snapshot& text) const noexcept {
-    const SearchProgram& program = *m_program;
-    std::vector<ByteRange> all;
-    if (program.mode == Mode::Bytes) {
-        const std::uint64_t n = program.pattern.size();
-        bytesForward(text, ByteOffset{0}, program.pattern, [&](std::uint64_t start) -> std::optional<std::uint64_t> {
-            const ByteRange range{ByteOffset{start}, ByteOffset{start + n}};
+    try {
+        const SearchProgram& program = *m_program;
+        std::vector<ByteRange> all;
+        if (program.mode == Mode::Bytes) {
+            const std::uint64_t n = program.pattern.size();
+            bytesForward(text, ByteOffset{0}, program.pattern,
+                         [&](std::uint64_t start) -> std::optional<std::uint64_t> {
+                             const ByteRange range{ByteOffset{start}, ByteOffset{start + n}};
+                             if (!acceptable(program, text, range)) {
+                                 return start + 1;
+                             }
+                             all.push_back(range);
+                             return start + n;
+                         });
+            return all;
+        }
+        regexForward(program, text, ByteOffset{0}, [&](ByteRange range, std::span<absl::string_view>) {
             if (!acceptable(program, text, range)) {
-                return start + 1;
+                return Next::Inside;
             }
             all.push_back(range);
-            return start + n;
+            return Next::After;
         });
         return all;
+    } catch (...) {
+        return {};
     }
-    regexForward(program, text, ByteOffset{0}, [&](ByteRange range, std::span<absl::string_view>) {
-        if (!acceptable(program, text, range)) {
-            return Next::Inside;
-        }
-        all.push_back(range);
-        return Next::After;
-    });
-    return all;
 }
 
 bool SearchPattern::matches(const Snapshot& text, ByteRange range) const noexcept {
-    const SearchProgram& program = *m_program;
-    if (range.empty() || range.end > text.size()) {
+    try {
+        const SearchProgram& program = *m_program;
+        if (range.empty() || range.end > text.size()) {
+            return false;
+        }
+        if (program.mode == Mode::Bytes) {
+            return range.size() == program.pattern.size() && text.text(range) == program.pattern &&
+                   acceptable(program, text, range);
+        }
+        std::vector<absl::string_view> groups(1);
+        std::string buffer;
+        return matchExactly(program, text, range, groups, buffer) && acceptable(program, text, range);
+    } catch (...) {
         return false;
     }
-    if (program.mode == Mode::Bytes) {
-        return range.size() == program.pattern.size() && text.text(range) == program.pattern &&
-               acceptable(program, text, range);
-    }
-    std::vector<absl::string_view> groups(1);
-    std::string buffer;
-    return matchExactly(program, text, range, groups, buffer) && acceptable(program, text, range);
 }
 
 std::string SearchPattern::replacementFor(const Snapshot& text, ByteRange match,
                                           std::string_view replacement) const noexcept {
-    const SearchProgram& program = *m_program;
-    if (!program.options.regex) {
-        return std::string(replacement);
-    }
-    std::vector<absl::string_view> groups(static_cast<std::size_t>(program.re->NumberOfCapturingGroups() + 1));
-    std::string buffer;
-    if (!matchExactly(program, text, match, groups, buffer)) {
-        const std::string whole = text.text(match);
-        groups.assign(1, absl::string_view(whole.data(), whole.size()));
+    try {
+        const SearchProgram& program = *m_program;
+        if (!program.options.regex) {
+            return std::string(replacement);
+        }
+        std::vector<absl::string_view> groups(static_cast<std::size_t>(program.re->NumberOfCapturingGroups() + 1));
+        std::string buffer;
+        if (!matchExactly(program, text, match, groups, buffer)) {
+            const std::string whole = text.text(match);
+            groups.assign(1, absl::string_view(whole.data(), whole.size()));
+            return expand(replacement, groups);
+        }
         return expand(replacement, groups);
+    } catch (...) {
+        return {};
     }
-    return expand(replacement, groups);
 }
 
 std::vector<TextEdit> SearchPattern::replacements(const Snapshot& text, std::string_view replacement) const noexcept {
-    const SearchProgram& program = *m_program;
-    std::vector<TextEdit> edits;
-    if (!program.options.regex) {
-        for (const ByteRange& range : findAll(text)) {
-            edits.push_back(TextEdit{range, std::string(replacement)});
+    try {
+        const SearchProgram& program = *m_program;
+        std::vector<TextEdit> edits;
+        if (!program.options.regex) {
+            for (const ByteRange& range : findAll(text)) {
+                edits.push_back(TextEdit{range, std::string(replacement)});
+            }
+            return edits;
         }
+        regexForward(program, text, ByteOffset{0}, [&](ByteRange range, std::span<absl::string_view> groups) {
+            if (!acceptable(program, text, range)) {
+                return Next::Inside;
+            }
+            edits.push_back(TextEdit{range, expand(replacement, groups)});
+            return Next::After;
+        });
         return edits;
+    } catch (...) {
+        return {};
     }
-    regexForward(program, text, ByteOffset{0}, [&](ByteRange range, std::span<absl::string_view> groups) {
-        if (!acceptable(program, text, range)) {
-            return Next::Inside;
-        }
-        edits.push_back(TextEdit{range, expand(replacement, groups)});
-        return Next::After;
-    });
-    return edits;
 }
 
 namespace commands {
@@ -552,51 +637,76 @@ FindResult findPrevious(const CommandInput& in, const SearchPattern& pattern, bo
 
 FindResult replaceNext(const CommandInput& in, const SearchPattern& pattern, std::string_view replacement,
                        bool wrap) noexcept {
-    const ByteRange current = in.state.primary().range();
-    if (current.empty() || !pattern.matches(in.text, current)) {
-        return findNext(in, pattern, wrap);
-    }
-    std::string text = pattern.replacementFor(in.text, current, replacement);
-    const std::uint64_t size = text.size();
-    FindResult result;
-    result.replaced = 1;
-    std::optional<ByteRange> next = pattern.findNext(in.text, current.end);
-    if (!next && wrap) {
-        next = pattern.findNext(in.text, ByteOffset{0});
-        if (next && next->end > current.begin) {
-            next.reset(); // Only the replaced match (or one overlapping it) is left.
+    try {
+        const ByteRange current = in.state.primary().range();
+        if (current.empty() || !pattern.matches(in.text, current)) {
+            return findNext(in, pattern, wrap);
         }
-        result.wrapped = next.has_value();
-    }
-    if (next) {
-        result.found = true;
-        if (next->begin >= current.end) {
-            const ByteOffset begin = current.begin + size + (next->begin - current.end);
-            next = ByteRange{begin, begin + next->size()};
+        std::string text;
+        if (!pattern.options().regex) {
+            text = std::string(replacement);
+        } else {
+            // Re-run replacement expansion on the matched slice; if OOM occurs during replacementFor,
+            // fall back cleanly by checking against a fresh allocation of non-empty replacement.
+            text = pattern.replacementFor(in.text, current, replacement);
+            if (text.empty() && !replacement.empty() && replacement.find('$') == std::string_view::npos &&
+                replacement.find('\\') == std::string_view::npos) {
+                FindResult fallback;
+                fallback.command.state = in.state;
+                return fallback;
+            }
         }
-        result.command.state = selecting(*next);
-    } else {
-        result.command.state = EditorState::caretAt(current.begin + size);
+        const std::uint64_t size = text.size();
+        FindResult result;
+        result.replaced = 1;
+        std::optional<ByteRange> next = pattern.findNext(in.text, current.end);
+        if (!next && wrap) {
+            next = pattern.findNext(in.text, ByteOffset{0});
+            if (next && next->end > current.begin) {
+                next.reset(); // Only the replaced match (or one overlapping it) is left.
+            }
+            result.wrapped = next.has_value();
+        }
+        if (next) {
+            result.found = true;
+            if (next->begin >= current.end) {
+                const ByteOffset begin = current.begin + size + (next->begin - current.end);
+                next = ByteRange{begin, begin + next->size()};
+            }
+            result.command.state = selecting(*next);
+        } else {
+            result.command.state = EditorState::caretAt(current.begin + size);
+        }
+        result.command.edits.push_back(TextEdit{current, std::move(text)});
+        result.command.kind = EditKind::Other;
+        return result;
+    } catch (...) {
+        FindResult fallback;
+        fallback.command.state = in.state;
+        return fallback;
     }
-    result.command.edits.push_back(TextEdit{current, std::move(text)});
-    result.command.kind = EditKind::Other;
-    return result;
 }
 
 FindResult replaceAll(const CommandInput& in, const SearchPattern& pattern, std::string_view replacement) noexcept {
-    FindResult result;
-    std::vector<TextEdit> edits = pattern.replacements(in.text, replacement);
-    std::vector<RawEdit> raw;
-    raw.reserve(edits.size());
-    for (const TextEdit& edit : edits) {
-        raw.push_back(RawEdit{edit.range, edit.text.size()});
+    try {
+        FindResult result;
+        std::vector<TextEdit> edits = pattern.replacements(in.text, replacement);
+        std::vector<RawEdit> raw;
+        raw.reserve(edits.size());
+        for (const TextEdit& edit : edits) {
+            raw.push_back(RawEdit{edit.range, edit.text.size()});
+        }
+        result.replaced = edits.size();
+        result.found = !edits.empty();
+        result.command.state = detail::mapState(in.state, raw);
+        result.command.edits = std::move(edits);
+        result.command.kind = EditKind::Other;
+        return result;
+    } catch (...) {
+        FindResult fallback;
+        fallback.command.state = in.state;
+        return fallback;
     }
-    result.replaced = edits.size();
-    result.found = !edits.empty();
-    result.command.state = detail::mapState(in.state, raw);
-    result.command.edits = std::move(edits);
-    result.command.kind = EditKind::Other;
-    return result;
 }
 
 } // namespace commands

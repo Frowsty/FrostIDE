@@ -894,6 +894,33 @@ std::size_t Workbench::offerRecovery() {
 
 // --- Markers ---
 
+namespace {
+
+class RunnableMarkerCache final : public QObject {
+public:
+    explicit RunnableMarkerCache(QObject* parent) : QObject(parent) {
+        setObjectName(QStringLiteral("_frostRunnableMarkerCache"));
+    }
+    bool valid = false;
+    std::uint64_t version = 0;
+    std::string path;
+    const void* solution = nullptr;
+    const void* cmakeModel = nullptr;
+    const void* testsWidget = nullptr;
+    bool hasCmake = false;
+    std::vector<ui::LineMarker> markers;
+};
+
+RunnableMarkerCache& runnableMarkerCache(DocumentEditorView& view) {
+    if (auto* existing = static_cast<RunnableMarkerCache*>(view.editor().findChild<QObject*>(
+            QStringLiteral("_frostRunnableMarkerCache"), Qt::FindDirectChildrenOnly))) {
+        return *existing;
+    }
+    return *new RunnableMarkerCache(&view.editor());
+}
+
+} // namespace
+
 void Workbench::refreshMarkers(DocumentEditorView& view) {
     std::vector<ui::LineMarker> markers;
     std::vector<build::BuildDiagnostic> buildDiagnostics;
@@ -917,29 +944,44 @@ void Workbench::refreshMarkers(DocumentEditorView& view) {
         markers.insert(markers.end(), live->second.begin(), live->second.end());
     }
     if (!view.path().empty() && !view.editor().fileInfo().largeFile) {
-        const std::string content = view.document().document().text().text();
-        const auto runnable = discoverTestsAndEntryPointsInFile(view.path(), content);
-        std::optional<EntryPointRun> run;
-        for (const auto& entry : runnable) {
-            if (entry.line <= 0 || !entry.isEntryPoint)
-                continue;
-            if (!run) {
-                const auto model = m_cmake ? m_cmake->service().model() : nullptr;
-                run = entryPointRun(m_solution.get(), model.get(), m_cmake != nullptr, view.path());
-            }
-            // The tooltip says what a click runs, or why it runs nothing.
-            const QString tip = run->project || !run->cmakeTarget.empty() ? run->label : run->unavailable;
-            markers.push_back(ui::LineMarker{LineIndex{static_cast<std::uint32_t>(entry.line - 1)},
-                                             ui::MarkerSeverity::RunTest, tip.toStdString()});
-        }
+        const auto model = m_cmake ? m_cmake->service().model() : nullptr;
         QWidget* testsWidget = m_window ? m_window->toolWindows().content(kUnitTestsToolWindow) : nullptr;
-        for (const run::GutterTestCase& testCase : unitTestsGutterCasesForFile(testsWidget, view.path(), content)) {
-            if (testCase.line <= 0)
-                continue;
-            markers.push_back(ui::LineMarker{LineIndex{static_cast<std::uint32_t>(testCase.line - 1)},
-                                             ui::MarkerSeverity::RunTest,
-                                             std::format("Run or debug {}", testCase.displayName)});
+        const std::uint64_t version = view.document().document().version();
+        auto& cache = runnableMarkerCache(view);
+        if (!cache.valid || cache.version != version || cache.path != view.path() ||
+            cache.solution != m_solution.get() || cache.cmakeModel != model.get() || cache.testsWidget != testsWidget ||
+            cache.hasCmake != (m_cmake != nullptr)) {
+            cache.markers.clear();
+            const std::string content = view.document().document().text().text();
+            const auto runnable = discoverTestsAndEntryPointsInFile(view.path(), content);
+            std::optional<EntryPointRun> run;
+            for (const auto& entry : runnable) {
+                if (entry.line <= 0 || !entry.isEntryPoint)
+                    continue;
+                if (!run) {
+                    run = entryPointRun(m_solution.get(), model.get(), m_cmake != nullptr, view.path());
+                }
+                // The tooltip says what a click runs, or why it runs nothing.
+                const QString tip = run->project || !run->cmakeTarget.empty() ? run->label : run->unavailable;
+                cache.markers.push_back(ui::LineMarker{LineIndex{static_cast<std::uint32_t>(entry.line - 1)},
+                                                       ui::MarkerSeverity::RunTest, tip.toStdString()});
+            }
+            for (const run::GutterTestCase& testCase : unitTestsGutterCasesForFile(testsWidget, view.path(), content)) {
+                if (testCase.line <= 0)
+                    continue;
+                cache.markers.push_back(ui::LineMarker{LineIndex{static_cast<std::uint32_t>(testCase.line - 1)},
+                                                       ui::MarkerSeverity::RunTest,
+                                                       std::format("Run or debug {}", testCase.displayName)});
+            }
+            cache.valid = true;
+            cache.version = version;
+            cache.path = view.path();
+            cache.solution = m_solution.get();
+            cache.cmakeModel = model.get();
+            cache.testsWidget = testsWidget;
+            cache.hasCmake = (m_cmake != nullptr);
         }
+        markers.insert(markers.end(), cache.markers.begin(), cache.markers.end());
     }
     view.editor().setLineMarkers(std::move(markers));
     view.editor().setDiagnostics(ui::EditorDiagnosticSource::Build, ui::lang::toEditorDiagnostics(buildDiagnostics));
@@ -947,6 +989,7 @@ void Workbench::refreshMarkers(DocumentEditorView& view) {
 
 void Workbench::refreshAllMarkers() {
     for (DocumentEditorView* view : m_editors->views()) {
+        runnableMarkerCache(*view).valid = false;
         refreshMarkers(*view);
     }
 }

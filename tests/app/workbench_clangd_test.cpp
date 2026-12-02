@@ -1274,4 +1274,152 @@ TEST(WorkbenchClangd, ACompilationDatabaseDirectiveInATrustedDotClangdIsNotClaim
     EXPECT_TRUE(fallbackAgreesWithClangd(rig, found->path, plain, true));
 }
 
+TEST(WorkbenchClangd, FallbackPushedOncePerGenerationBoundedHeaderProbeAndRepushedAfterCrashRestart) {
+    frost::test::disableCrashDialogs();
+    auto& fs = frost::io::realFileSystem();
+    WorkDir profile("clangd-fallback-once-and-restart");
+    // Place the project in a temp dir outside the repo build tree so clangd does not inherit the
+    // build directory's compile_commands.json as an ancestor database.
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid()) << temp.errorString().toStdString();
+    const std::string root = frost::io::normalizePath(QDir::toNativeSeparators(temp.path()).toStdString()).value_or("");
+    ASSERT_FALSE(root.empty());
+    const std::string cppHeader =
+        frost::io::normalizePath(frost::io::joinPath(root, "cpp_hdr.h").value_or("")).value_or("");
+    const std::string lateHeader =
+        frost::io::normalizePath(frost::io::joinPath(root, "late_marker.h").value_or("")).value_or("");
+    ASSERT_TRUE(fs.writeFileAtomic(cppHeader, "namespace demo { int value = 1; }\n").has_value());
+    ASSERT_TRUE(
+        fs.writeFileAtomic(lateHeader, std::string(5000, ' ') + "\nnamespace late_only { int y = 2; }\n").has_value());
+
+    struct SpyState {
+        std::mutex mutex;
+        std::string stdinLog;
+        frost::io::IAsyncProcess* liveClangd = nullptr;
+    };
+    class SpyAsyncProcess final : public frost::io::IAsyncProcess {
+    public:
+        SpyAsyncProcess(std::unique_ptr<frost::io::IAsyncProcess> inner, std::shared_ptr<SpyState> state)
+            : m_inner(std::move(inner)), m_state(std::move(state)) {
+            std::lock_guard lock(m_state->mutex);
+            m_state->liveClangd = m_inner.get();
+        }
+        ~SpyAsyncProcess() override {
+            std::lock_guard lock(m_state->mutex);
+            if (m_state->liveClangd == m_inner.get())
+                m_state->liveClangd = nullptr;
+        }
+        frost::io::ProcessId pid() const noexcept override { return m_inner->pid(); }
+        frost::sched::Task<frost::Result<std::size_t>> readStdout(std::span<char> buffer,
+                                                                  std::stop_token token) override {
+            return m_inner->readStdout(buffer, token);
+        }
+        frost::sched::Task<frost::Result<std::size_t>> readStderr(std::span<char> buffer,
+                                                                  std::stop_token token) override {
+            return m_inner->readStderr(buffer, token);
+        }
+        frost::sched::Task<frost::Result<void>> writeStdin(std::string bytes, std::stop_token token) override {
+            {
+                std::lock_guard lock(m_state->mutex);
+                m_state->stdinLog += bytes;
+            }
+            return m_inner->writeStdin(std::move(bytes), token);
+        }
+        void closeStdin() noexcept override { m_inner->closeStdin(); }
+        frost::sched::Task<frost::Result<frost::io::ExitStatus>> exited(std::stop_token token) override {
+            return m_inner->exited(token);
+        }
+        frost::Result<void> terminate() override { return m_inner->terminate(); }
+        frost::sched::Task<frost::Result<frost::io::ProcessResult>>
+        communicate(std::string stdinData, frost::IClock::Duration timeout, std::stop_token token) override {
+            return m_inner->communicate(std::move(stdinData), timeout, token);
+        }
+
+    private:
+        std::unique_ptr<frost::io::IAsyncProcess> m_inner;
+        std::shared_ptr<SpyState> m_state;
+    };
+    class SpyClangdLauncher final : public frost::io::IProcessLauncher {
+    public:
+        frost::Result<std::unique_ptr<frost::io::IProcess>> launch(const frost::io::ProcessSpec& spec) override {
+            return frost::io::realProcessLauncher().launch(spec);
+        }
+        frost::Result<std::unique_ptr<frost::io::IAsyncProcess>>
+        launchAsync(const frost::io::ProcessSpec& spec, const frost::io::AsyncContext& context) override {
+            auto launched = frost::io::realProcessLauncher().launchAsync(spec, context);
+            if (!launched)
+                return launched;
+            const auto name = frost::io::fileName(spec.executable);
+            if ((name == "clangd" || name == "clangd.exe" || name == "frost-clang" || name == "frost-clang.exe") &&
+                spec.stdinMode == frost::io::Stdio::Pipe) {
+                return std::make_unique<SpyAsyncProcess>(std::move(*launched), state);
+            }
+            return launched;
+        }
+        std::size_t countFallbackNotificationsFor(std::string_view fileName) const {
+            std::lock_guard lock(state->mutex);
+            std::size_t count = 0;
+            std::size_t pos = 0;
+            while ((pos = state->stdinLog.find("compilationDatabaseChanges", pos)) != std::string::npos) {
+                const std::size_t end = state->stdinLog.find("Content-Length:", pos);
+                const std::string_view slice(state->stdinLog.data() + pos,
+                                             (end == std::string::npos ? state->stdinLog.size() : end) - pos);
+                if (slice.find(fileName) != std::string_view::npos)
+                    ++count;
+                pos += 26;
+            }
+            return count;
+        }
+        bool terminateLiveClangd() {
+            std::lock_guard lock(state->mutex);
+            if (!state->liveClangd)
+                return false;
+            return state->liveClangd->terminate().has_value();
+        }
+        std::shared_ptr<SpyState> state = std::make_shared<SpyState>();
+    };
+
+    SpyClangdLauncher spy;
+    RigOptions options;
+    options.launcher = &spy;
+    options.workbench.clangd = true;
+    options.workbench.clangdJobs = 1;
+    WorkbenchRig rig(profile, std::move(options));
+    ASSERT_TRUE(rig.trust->trust(root));
+    ASSERT_TRUE(rig.workbench->openPath(root).has_value());
+    ASSERT_TRUE(rig.workbench->openPath(cppHeader).has_value());
+    ASSERT_TRUE(rig.workbench->openPath(lateHeader).has_value());
+    ASSERT_TRUE(waitFor(
+        [&] {
+            return rig.workbench->clangd() && rig.workbench->clangd()->state() == frost::lang::ClangdState::Running &&
+                   spy.countFallbackNotificationsFor("cpp_hdr.h") >= 1U;
+        },
+        kPatience));
+
+    // cpp_hdr.h (marker within 4 KiB) gets exactly 1 fallback push; late_marker.h (marker beyond 4 KiB) gets 0.
+    EXPECT_EQ(spy.countFallbackNotificationsFor("cpp_hdr.h"), 1U);
+    EXPECT_EQ(spy.countFallbackNotificationsFor("late_marker.h"), 0U);
+
+    // Editing cpp_hdr.h repeatedly must NOT re-send workspace/didChangeConfiguration on every edit.
+    auto* view = rig.workbench->editors().find(cppHeader);
+    ASSERT_NE(view, nullptr);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(view->editor().pasteText("// edit\n"));
+        QCoreApplication::processEvents();
+    }
+    EXPECT_EQ(spy.countFallbackNotificationsFor("cpp_hdr.h"), 1U);
+
+    // Crash-restarting clangd under the SAME Workbench generation must reset the tracker and re-push fallback.
+    const unsigned restartsBefore = rig.workbench->clangd()->restarts();
+    ASSERT_TRUE(spy.terminateLiveClangd());
+    ASSERT_TRUE(waitFor(
+        [&] {
+            return rig.workbench->clangd() && rig.workbench->clangd()->restarts() > restartsBefore &&
+                   rig.workbench->clangd()->state() == frost::lang::ClangdState::Running &&
+                   spy.countFallbackNotificationsFor("cpp_hdr.h") >= 2U;
+        },
+        kPatience));
+    EXPECT_EQ(spy.countFallbackNotificationsFor("cpp_hdr.h"), 2U);
+}
+
 } // namespace

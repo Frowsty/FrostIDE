@@ -186,6 +186,63 @@ TEST(CMakeCompileDatabase, LanguageStandardIsEmittedWhenFragmentsOmitStdFlag) {
     const auto gnuCommands = synthesizeCMakeCompileCommands(gnu, kPosix);
     ASSERT_FALSE(gnuCommands.empty());
     EXPECT_NE(std::ranges::find(gnuCommands[0].arguments, "-std=c++20"), gnuCommands[0].arguments.end());
+
+    gnu.targets[0].compileGroups[0].languageExtensions = true;
+    const auto gnuExtCommands = synthesizeCMakeCompileCommands(gnu, kPosix);
+    ASSERT_FALSE(gnuExtCommands.empty());
+    EXPECT_NE(std::ranges::find(gnuExtCommands[0].arguments, "-std=gnu++20"), gnuExtCommands[0].arguments.end());
+}
+
+TEST(CMakeCompileDatabase, EmitsImplicitIncludesTargetSysrootMsCompatAndAdditionalLanguages) {
+    CMakeProject msvc = projectWith({.language = "CXX",
+                                     .compilerPath = "C:/VC/cl.exe",
+                                     .compilerId = "MSVC",
+                                     .compilerVersion = "19.44.35229.0",
+                                     .target = "x86_64-pc-windows-msvc",
+                                     .implicitIncludeDirectories = {"C:/VC/include", "C:/SDK/ucrt"}});
+    msvc.multiConfig = true;
+    msvc.configuration = "Debug";
+    const auto msvcCmds = synthesizeCMakeCompileCommands(msvc, kWindowsShell);
+    ASSERT_FALSE(msvcCmds.empty());
+    const auto& msvcArgs = msvcCmds[0].arguments;
+    EXPECT_NE(std::ranges::find(msvcArgs, "--target=x86_64-pc-windows-msvc"), msvcArgs.end());
+    EXPECT_NE(std::ranges::find(msvcArgs, "-fms-compatibility-version=19.44"), msvcArgs.end());
+    EXPECT_NE(std::ranges::find(msvcArgs, R"(/imsvcC:\VC\include)"), msvcArgs.end());
+    EXPECT_NE(std::ranges::find(msvcArgs, R"(/imsvcC:\SDK\ucrt)"), msvcArgs.end());
+
+    CMakeProject cross = projectWith({.language = "CXX",
+                                      .compilerPath = "/opt/bin/aarch64-g++",
+                                      .compilerId = "GNU",
+                                      .target = "aarch64-linux-gnu",
+                                      .implicitIncludeDirectories = {"/opt/sysroot/usr/include/c++/14"}});
+    cross.targets[0].compileGroups[0].sysroot = "/opt/sysroot";
+    const auto crossCmds = synthesizeCMakeCompileCommands(cross, kPosix);
+    ASSERT_FALSE(crossCmds.empty());
+    const auto& crossArgs = crossCmds[0].arguments;
+    EXPECT_NE(std::ranges::find(crossArgs, "--target=aarch64-linux-gnu"), crossArgs.end());
+    EXPECT_NE(std::ranges::find(crossArgs, "--sysroot=/opt/sysroot"), crossArgs.end());
+    EXPECT_NE(std::ranges::find(crossArgs, "/opt/sysroot/usr/include/c++/14"), crossArgs.end());
+
+    CMakeProject extraLangs;
+    extraLangs.sourceDirectory = at("");
+    extraLangs.buildDirectory = at("build");
+    extraLangs.toolchains.push_back({.language = "CUDA", .compilerPath = "/usr/bin/clang++", .compilerId = "Clang"});
+    extraLangs.toolchains.push_back({.language = "OBJC", .compilerPath = "/usr/bin/clang", .compilerId = "Clang"});
+    extraLangs.toolchains.push_back({.language = "OBJCXX", .compilerPath = "/usr/bin/clang++", .compilerId = "Clang"});
+    CMakeTarget t;
+    t.name = "gpu";
+    t.compileGroups.push_back({.language = "CUDA", .languageStandard = "20"});
+    t.compileGroups.push_back({.language = "OBJC", .languageStandard = "11"});
+    t.compileGroups.push_back({.language = "OBJCXX", .languageStandard = "20"});
+    t.sources.push_back({.path = at("kernel.cu"), .compileGroup = 0});
+    t.sources.push_back({.path = at("bridge.m"), .compileGroup = 1});
+    t.sources.push_back({.path = at("view.mm"), .compileGroup = 2});
+    extraLangs.targets.push_back(std::move(t));
+    const auto langCmds = synthesizeCMakeCompileCommands(extraLangs, kPosix);
+    ASSERT_EQ(langCmds.size(), 3U);
+    EXPECT_EQ(langCmds[0].file, at("kernel.cu"));
+    EXPECT_EQ(langCmds[1].file, at("bridge.m"));
+    EXPECT_EQ(langCmds[2].file, at("view.mm"));
 }
 
 } // namespace

@@ -438,6 +438,37 @@ TEST(CMakeFileApi, ReadsTheRecordedReply) {
     EXPECT_EQ(readCMakeFileApiReply(tree.fs, build(), "DEBUG").value()->configuration, "Debug");
 }
 
+TEST(CMakeFileApi, ReadsToolchainImplicitIncludesTargetAndCompileGroupSysroot) {
+    ReplyTree tree;
+    const std::string toolchainsPath = build(".cmake/api/v1/reply/toolchains-v1-6a7b.json");
+    std::string tcText = tree.fs.readFile(toolchainsPath).value();
+    frost::test::replaceAll(
+        tcText, R"("implicit": {},)",
+        R"("target": "aarch64-linux-gnu", "implicit": {"includeDirectories": ["/opt/sysroot/usr/include", "rel/inc"]},)");
+    ASSERT_TRUE(tree.fs.writeFileAtomic(toolchainsPath, tcText).has_value());
+
+    const std::string targetPath = build(".cmake/api/v1/reply/target-core-Debug-44dd.json");
+    std::string targetText = tree.fs.readFile(targetPath).value();
+    frost::test::replaceAll(
+        targetText, R"("languageStandard": {"backtraces": [1], "standard": "11"},)",
+        R"("languageStandard": {"backtraces": [1], "standard": "11", "extensions": true}, "sysroot": {"path": "sysroot"},)");
+    ASSERT_TRUE(tree.fs.writeFileAtomic(targetPath, targetText).has_value());
+
+    auto read = readCMakeFileApiReply(tree.fs, build());
+    ASSERT_TRUE(read.has_value() && read->has_value()) << (read ? "" : read.error().describe());
+    const CMakeProject& project = **read;
+    ASSERT_EQ(project.toolchains.size(), 1U);
+    EXPECT_EQ(project.toolchains[0].target, "aarch64-linux-gnu");
+    ASSERT_EQ(project.toolchains[0].implicitIncludeDirectories.size(), 2U);
+    EXPECT_EQ(project.toolchains[0].implicitIncludeDirectories[1], build("rel/inc"));
+
+    const CMakeTarget* core = project.findTarget("core");
+    ASSERT_NE(core, nullptr);
+    ASSERT_EQ(core->compileGroups.size(), 1U);
+    EXPECT_EQ(core->compileGroups[0].sysroot, source("sysroot"));
+    EXPECT_EQ(core->compileGroups[0].languageExtensions, std::optional<bool>(true));
+}
+
 TEST(CMakeFileApi, RetainsEverySourceOrigin) {
     ReplyTree tree;
     const std::string path = build(".cmake/api/v1/reply/target-core-Debug-44dd.json");

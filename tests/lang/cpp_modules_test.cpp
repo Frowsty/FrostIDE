@@ -98,11 +98,57 @@ TEST(CppModules, AcceptsExplicitOutputAndClangClObjectFlagWithoutChangingTheCapt
     EXPECT_EQ(graph->rules.size(), 2U);
     const auto launches = launcher.launches();
     ASSERT_EQ(launches.size(), 2U);
-    const auto derived = io::joinPath(root, "compile_commands.p1689.json").value();
-    EXPECT_EQ(launches.back().spec.arguments,
-              (std::vector<std::string>{"-format=p1689", "-compilation-database=" + derived}));
+    ASSERT_EQ(launches.back().spec.arguments.size(), 2U);
+    EXPECT_EQ(launches.back().spec.arguments[0], "-format=p1689");
+    const std::string& dbArg = launches.back().spec.arguments[1];
+    ASSERT_TRUE(dbArg.starts_with("-compilation-database=")) << dbArg;
+    const std::string derived = dbArg.substr(std::string_view("-compilation-database=").size());
+    EXPECT_NE(documentKey(derived), documentKey(database));
+    EXPECT_EQ(documentKey(io::parentPath(derived)), documentKey(root));
+    EXPECT_TRUE(io::fileName(derived).starts_with("compile_commands.p1689.")) << derived;
+    EXPECT_TRUE(io::fileName(derived).ends_with(".json")) << derived;
     EXPECT_FALSE(fs.exists(derived).value_or(true));
     EXPECT_EQ(fs.readFile(database).value_or(""), request.databaseBytes);
+}
+
+TEST(CppModules, HandlesJoinedOutputMissingMsvcFoAndPreexistingStaleTempFile) {
+    const auto root = rootPath();
+    const auto database = databasePath();
+    const auto compiler = compilerPath();
+    const auto clangCl = io::joinPath(root, "clang-cl").value();
+    const auto joinedOut = io::joinPath(root, "joined.o").value();
+    const auto defaultClOut = io::joinPath(root, "unit.obj").value();
+    const auto dirClOut = io::joinPath(root, "objs/other.obj").value();
+    const auto unitFile = io::joinPath(root, "unit.cpp").value();
+    const auto otherFile = io::joinPath(root, "other.cpp").value();
+    const auto request =
+        requestFor(Json::array({command(Json::array({compiler, "-c", "source.cpp", "-ojoined.o"})),
+                                Json::object()
+                                    .set("directory", root)
+                                    .set("file", unitFile)
+                                    .set("arguments", Json::array({clangCl, "/c", unitFile})),
+                                Json::object()
+                                    .set("directory", root)
+                                    .set("file", otherFile)
+                                    .set("arguments", Json::array({clangCl, "/c", otherFile, "/Foobjs/"}))}));
+    ManualClock clock;
+    io::MemFs fs(clock);
+    ASSERT_TRUE(fs.createDirectories(root));
+    ASSERT_TRUE(fs.writeFileAtomic(database, request.databaseBytes));
+    // A leftover static temp file from a prior crash must not block future scans.
+    ASSERT_TRUE(fs.writeFileAtomic(io::joinPath(root, "compile_commands.p1689.json").value(), "stale"));
+    io::ScriptedProcessLauncher launcher;
+    launcher.expect({.stdoutBytes = "LLVM version 23.1.4\n"});
+    const auto report = Json::object()
+                            .set("version", 1)
+                            .set("revision", 0)
+                            .set("rules", Json::array({Json::object().set("primary-output", joinedOut),
+                                                       Json::object().set("primary-output", defaultClOut),
+                                                       Json::object().set("primary-output", dirClOut)}));
+    launcher.expect({.stdoutBytes = report.dump()});
+    const auto graph = scanCppModules(launcher, fs, request);
+    ASSERT_TRUE(graph) << graph.error().describe();
+    EXPECT_EQ(graph->rules.size(), 3U);
 }
 
 TEST(CppModules, RejectsMissingAmbiguousAndRepeatedOutputsBeforeStartingTheScanner) {

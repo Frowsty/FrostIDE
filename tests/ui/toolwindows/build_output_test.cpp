@@ -300,5 +300,45 @@ TEST(BuildOutputPane, ABurstOfLinesReachesTheViewInOneEditAndOneScroll) {
     pane.hide();
 }
 
+TEST(BuildOutputPane, CapsMaximumBlockCountToBoundMemory) {
+    BuildOutputPane pane;
+    EXPECT_GT(pane.editor()->maximumBlockCount(), 0);
+    EXPECT_LE(pane.editor()->maximumBlockCount(), 100000);
+}
+
+TEST(BuildOutputPane, TrimmedBlockOffsetRemapsLineAtMarkClickableAndKeyboardJump) {
+    BuildOutputPane pane;
+    pane.resize(600, 300);
+    pane.show();
+    pane.editor()->setMaximumBlockCount(10);
+    // Append 25 lines with the diagnostic on log index 20. After trimming to 10 blocks,
+    // log indices 15..24 occupy editor blocks 0..9, so log index 20 sits at block 5.
+    for (int i = 0; i < 25; ++i) {
+        pane.appendLine(BuildOutputKind::Stdout,
+                        i == 20 ? QString::fromStdString(errorLine()) : QStringLiteral("line %1").arg(i));
+    }
+    QCoreApplication::processEvents();
+    ASSERT_EQ(pane.editor()->document()->blockCount(), 10);
+    const QTextBlock diagBlock = pane.editor()->document()->findBlockByNumber(5);
+    ASSERT_TRUE(diagBlock.isValid());
+    EXPECT_EQ(diagBlock.text().toStdString(), errorLine());
+
+    // addDiagnostic calls markClickable(20), which must remap to block 5 rather than block 20.
+    pane.addDiagnostic(errorDiagnostic());
+    EXPECT_TRUE(diagBlock.begin().fragment().charFormat().fontUnderline());
+
+    // lineAt() on block 5 must return log index 20.
+    const QPoint onDiag = pane.editor()->cursorRect(QTextCursor(diagBlock)).center() + QPoint(4, 0);
+    EXPECT_EQ(pane.lineAt(onDiag), std::optional<std::size_t>(20U));
+
+    // Pressing Enter on block 5 must jump to the diagnostic recorded at log index 20.
+    test::SignalLog jumps(&pane, &BuildOutputPane::openLocation);
+    pane.editor()->setTextCursor(QTextCursor(diagBlock));
+    test::pressKey(pane.editor(), Qt::Key_Return);
+    ASSERT_EQ(jumps.count(), 1);
+    EXPECT_EQ(jumps.at(0).at(1).toInt(), 7);
+    pane.hide();
+}
+
 } // namespace
 } // namespace frost::ui

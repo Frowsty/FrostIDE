@@ -278,9 +278,15 @@ endif()
 
 function(frost_deploy_clang_platform target)
     # Copy, never link, the isolated /MT LLVM engine into the application's runtime directory.
+    # On Windows, copy the companion PDBs too so staging and symbolization find matching debug info.
+    set(_frost_clang_deploy_files $<TARGET_FILE:frost-clang> $<TARGET_FILE:frost-analyzer>)
+    if(MSVC)
+        list(APPEND _frost_clang_deploy_files
+            $<TARGET_PDB_FILE:frost-clang> $<TARGET_PDB_FILE:frost-analyzer>)
+    endif()
     add_custom_target(${target}_platform_engine
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:frost-clang> $<TARGET_FILE:frost-analyzer> $<TARGET_FILE_DIR:${target}>
+            ${_frost_clang_deploy_files} $<TARGET_FILE_DIR:${target}>
         DEPENDS frost-clang frost-analyzer VERBATIM)
     add_dependencies(${target} ${target}_platform_engine)
 endfunction()

@@ -12,6 +12,7 @@
 #include "engine_integration_internal.hpp"
 #include "engine_native_host_internal.hpp"
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QPushButton>
 
@@ -442,45 +443,48 @@ Result<std::uint64_t> EngineIntegration::Impl::send(const std::string& method, l
                 completed(result);
                 completed = {};
             }
-            QMetaObject::invokeMethod(
-                self.data(),
-                [self, observed, currentEpoch, expectedRoot, revision, exactSession, requestId, method, mayChangeAssets,
-                 result = std::move(result), completed = std::move(completed)]() mutable {
-                    if (!self)
-                        return;
-                    auto& impl = *self->m_impl;
-                    if (!impl.admitted(currentEpoch, expectedRoot, revision) || impl.session.get() != exactSession ||
-                        !impl.currentIdentity(observed))
-                        return;
-                    if (method != "shader.language") {
-                        impl.requests.erase(*requestId);
-                        impl.lastCompletedRequest = *requestId;
-                        if (impl.lastRequest == *requestId) {
-                            impl.lastReply = result ? *result : lang::Json{};
-                            impl.lastError = result ? std::string{} : result.error().message();
+            if (QCoreApplication* app = QCoreApplication::instance()) {
+                QMetaObject::invokeMethod(
+                    app,
+                    [self, observed, currentEpoch, expectedRoot, revision, exactSession, requestId, method,
+                     mayChangeAssets, result = std::move(result), completed = std::move(completed)]() mutable {
+                        if (!self)
+                            return;
+                        auto& impl = *self->m_impl;
+                        if (!impl.admitted(currentEpoch, expectedRoot, revision) ||
+                            impl.session.get() != exactSession || !impl.currentIdentity(observed))
+                            return;
+                        if (method != "shader.language") {
+                            impl.requests.erase(*requestId);
+                            impl.lastCompletedRequest = *requestId;
+                            if (impl.lastRequest == *requestId) {
+                                impl.lastReply = result ? *result : lang::Json{};
+                                impl.lastError = result ? std::string{} : result.error().message();
+                            }
+                            impl.updateControls();
+                            EngineCommandReply reply;
+                            reply.identity = observed;
+                            reply.identity.schema = lang::Json{};
+                            reply.identity.availableCommands.clear();
+                            reply.method = method;
+                            reply.success = result.has_value();
+                            reply.message = result ? result->dump() : result.error().message();
+                            reply.data =
+                                result ? *result : lang::Json::object().set("message", result.error().message());
+                            if (impl.pushSink)
+                                impl.pushSink(std::move(reply));
+                            impl.setStatus(result ? QStringLiteral("Command completed") : qs(result.error().message()));
+                            // Invalidate on possible content changes. Read-only queries can finish
+                            // while an asset reference query is pending or its snapshot is displayed.
+                            if (result && mayChangeAssets)
+                                impl.clearAssetUsages();
                         }
-                        impl.updateControls();
-                        EngineCommandReply reply;
-                        reply.identity = observed;
-                        reply.identity.schema = lang::Json{};
-                        reply.identity.availableCommands.clear();
-                        reply.method = method;
-                        reply.success = result.has_value();
-                        reply.message = result ? result->dump() : result.error().message();
-                        reply.data = result ? *result : lang::Json::object().set("message", result.error().message());
-                        if (impl.pushSink)
-                            impl.pushSink(std::move(reply));
-                        impl.setStatus(result ? QStringLiteral("Command completed") : qs(result.error().message()));
-                        // Invalidate on possible content changes. Read-only queries can finish
-                        // while an asset reference query is pending or its snapshot is displayed.
-                        if (result && mayChangeAssets)
-                            impl.clearAssetUsages();
-                    }
-                    // Command replies never change the toolbar's play/paused/frame state.
-                    if (completed)
-                        completed(std::move(result));
-                },
-                Qt::QueuedConnection);
+                        // Command replies never change the toolbar's play/paused/frame state.
+                        if (completed)
+                            completed(std::move(result));
+                    },
+                    Qt::QueuedConnection);
+            }
         },
         std::move(stop));
     if (!started) {

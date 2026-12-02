@@ -517,4 +517,24 @@ TEST(ThreadPool, NoLostWakeups) {
     pool.waitIdle();
 }
 
+TEST(ThreadPool, OnThreadStartRunsOnEveryWorkerAndTimerThread) {
+    std::mutex idsMutex;
+    std::vector<std::thread::id> startedIds;
+    {
+        ThreadPool pool(ThreadPoolOptions{
+            .workerCount = 3,
+            .onThreadStart =
+                [&] {
+                    const std::scoped_lock lock(idsMutex);
+                    startedIds.push_back(std::this_thread::get_id());
+                },
+        });
+        pool.waitIdle();
+    }
+    // 3 worker threads + 1 timer thread = 4 distinct threads.
+    EXPECT_EQ(startedIds.size(), 4U);
+    std::ranges::sort(startedIds);
+    EXPECT_EQ(std::ranges::unique(startedIds).begin() - startedIds.begin(), 4);
+}
+
 } // namespace

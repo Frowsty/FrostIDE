@@ -43,7 +43,9 @@ enum SlotState : int { kIdle, kRequested, kRunning, kDone };
 struct SampleSlot {
     std::atomic<int> state{kIdle};
     pid_t tid = 0;
-    StackSample* out = nullptr;
+    // Stored inside the slot so a delayed signal handler after timeout/abandonment writes into
+    // this leaked slot rather than into a destroyed caller buffer.
+    StackSample sample{};
     sem_t done;
 };
 
@@ -85,7 +87,7 @@ void sampleHandler(int, siginfo_t*, void* rawContext) noexcept {
         slot->state.compare_exchange_strong(expected, kRunning, std::memory_order_acq_rel)) {
         const auto* context = static_cast<const ucontext_t*>(rawContext);
         const auto ip = static_cast<std::uintptr_t>(context->uc_mcontext.gregs[REG_RIP]);
-        StackSample& out = *slot->out;
+        StackSample& out = slot->sample;
         out.count = 0;
         UnwindState state{&out, ip, false};
         (void)_Unwind_Backtrace(&collect, &state);
@@ -158,7 +160,7 @@ bool waitFor(sem_t& semaphore, long millis) noexcept {
 
 class PosixThreadSampler final : public IThreadSampler {
 public:
-    PosixThreadSampler(int signal, pid_t tid) noexcept : m_signal(signal), m_tid(tid) {
+    PosixThreadSampler(int signal, pid_t tid) : m_signal(signal), m_tid(tid) {
         m_slot->tid = tid;
         (void)sem_init(&m_slot->done, 0, 0);
     }
@@ -173,39 +175,46 @@ public:
     }
 
     Result<void> sample(StackSample& out) noexcept override {
-        if (m_abandoned) {
-            return fail(ErrorCode::IoError, "the thread sampler was abandoned after a stuck handler");
-        }
-        const std::scoped_lock lock(sampleMutex());
-        out.count = 0;
-        out.outcome = StackSample::Outcome::Empty;
-        m_slot->out = &out;
-        m_slot->state.store(kRequested, std::memory_order_release);
-        g_slot.store(m_slot, std::memory_order_release);
-        if (::syscall(SYS_tgkill, ::getpid(), m_tid, m_signal) != 0) {
-            const int error = errno;
-            m_slot->state.store(kIdle, std::memory_order_release);
-            g_slot.store(nullptr, std::memory_order_release);
-            return fail(ErrorCode::IoError, std::format("tgkill failed (errno {})", error));
-        }
-        bool taken = waitFor(m_slot->done, 20);
-        if (!taken) {
-            int expected = kRequested;
-            if (m_slot->state.compare_exchange_strong(expected, kIdle, std::memory_order_acq_rel)) {
+        try {
+            if (m_abandoned) {
+                return fail(ErrorCode::IoError, "the thread sampler was abandoned after a stuck handler");
+            }
+            const std::scoped_lock lock(sampleMutex());
+            out.count = 0;
+            out.outcome = StackSample::Outcome::Empty;
+            m_slot->sample.count = 0;
+            m_slot->sample.outcome = StackSample::Outcome::Empty;
+            m_slot->state.store(kRequested, std::memory_order_release);
+            g_slot.store(m_slot, std::memory_order_release);
+            if (::syscall(SYS_tgkill, ::getpid(), m_tid, m_signal) != 0) {
+                const int error = errno;
+                m_slot->state.store(kIdle, std::memory_order_release);
                 g_slot.store(nullptr, std::memory_order_release);
-                return fail(ErrorCode::Timeout, "the sampled thread did not run its handler within 20 ms");
+                return fail(ErrorCode::IoError, std::format("tgkill failed (errno {})", error));
             }
-            // The handler is running (or just finished): wait for it.
-            taken = waitFor(m_slot->done, 1000);
+            bool taken = waitFor(m_slot->done, 20);
             if (!taken) {
-                m_abandoned = true;
-                return fail(ErrorCode::IoError, "the sampling handler did not finish");
+                int expected = kRequested;
+                if (m_slot->state.compare_exchange_strong(expected, kIdle, std::memory_order_acq_rel)) {
+                    g_slot.store(nullptr, std::memory_order_release);
+                    return fail(ErrorCode::Timeout, "the sampled thread did not run its handler within 20 ms");
+                }
+                // The handler is running (or just finished): wait for it.
+                taken = waitFor(m_slot->done, 1000);
+                if (!taken) {
+                    g_slot.store(nullptr, std::memory_order_release);
+                    m_abandoned = true;
+                    return fail(ErrorCode::IoError, "the sampling handler did not finish");
+                }
             }
+            g_slot.store(nullptr, std::memory_order_release);
+            out = m_slot->sample;
+            m_slot->state.store(kIdle, std::memory_order_release);
+            out.outcome = out.count != 0 ? StackSample::Outcome::Captured : StackSample::Outcome::Empty;
+            return {};
+        } catch (...) {
+            return fail(ErrorCode::Internal);
         }
-        g_slot.store(nullptr, std::memory_order_release);
-        m_slot->state.store(kIdle, std::memory_order_release);
-        out.outcome = out.count != 0 ? StackSample::Outcome::Captured : StackSample::Outcome::Empty;
-        return {};
     }
 
     [[nodiscard]] std::uint64_t threadId() const noexcept override { return static_cast<std::uint64_t>(m_tid); }

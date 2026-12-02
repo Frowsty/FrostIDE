@@ -137,6 +137,40 @@ std::optional<T> readLittleEndian(std::string_view bytes, std::size_t offset) no
     return value;
 }
 
+// cmd.exe metacharacters that can split commands, redirect streams, expand variables, or break quoting.
+constexpr std::string_view kCmdMetaCharacters = "&|<>^()%!\"\r\n";
+
+bool containsCmdMetaCharacter(std::string_view text) noexcept {
+    return text.find_first_of(kCmdMetaCharacters) != std::string_view::npos ||
+           text.find('\0') != std::string_view::npos;
+}
+
+bool hasUnbalancedWindowsQuotes(std::string_view text) noexcept {
+    bool quoted = false;
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] == '\\') {
+            std::size_t backslashes = 0;
+            while (i < text.size() && text[i] == '\\') {
+                ++backslashes;
+                ++i;
+            }
+            if (i < text.size() && text[i] == '"' && (backslashes % 2 == 1)) {
+                ++i; // Escaped literal quote; does not toggle.
+            }
+            continue;
+        }
+        if (text[i] == '"') {
+            if (quoted && i + 1 < text.size() && text[i + 1] == '"') {
+                i += 2; // Escaped literal quote inside quotes.
+                continue;
+            }
+            quoted = !quoted;
+        }
+        ++i;
+    }
+    return quoted;
+}
+
 } // namespace
 
 std::span<const std::string_view> runPropertyNames() noexcept { return kRunPropertyNames; }
@@ -596,6 +630,23 @@ Result<io::ProcessSpec> runProcessSpec(const RunCommand& command, ConsoleMode mo
         if (cmdPath.empty()) {
             return fail(ErrorCode::InvalidArgument, "an external console needs the path of cmd.exe");
         }
+        if (containsCmdMetaCharacter(command.executable)) {
+            return fail(
+                ErrorCode::InvalidArgument,
+                std::format("the program path '{}' contains characters unsafe for cmd.exe", command.executable));
+        }
+        if (command.arguments.find_first_of("\r\n") != std::string::npos ||
+            command.arguments.find('\0') != std::string::npos || hasUnbalancedWindowsQuotes(command.arguments)) {
+            return fail(ErrorCode::InvalidArgument, "the program arguments contain characters unsafe for cmd.exe");
+        }
+        const std::vector<std::string> parsedArguments = splitWindowsArguments(command.arguments);
+        for (const std::string& argument : parsedArguments) {
+            if (containsCmdMetaCharacter(argument)) {
+                return fail(ErrorCode::InvalidArgument,
+                            "the program arguments contain cmd.exe metacharacters that cannot be safely launched "
+                            "in an external console");
+            }
+        }
         spec.executable = std::string(cmdPath);
         /*
          * /d skips the AutoRun commands, /s strips exactly the outer quotes. In cmd's command-line
@@ -605,9 +656,9 @@ Result<io::ProcessSpec> runProcessSpec(const RunCommand& command, ConsoleMode mo
          * 2026-11-02: 3, 0, 255 and 0xC0000005 came back unchanged).
          */
         std::string tail = std::format("/d /s /c \"\"{}\"", command.executable);
-        if (!command.arguments.empty()) {
+        for (const std::string& argument : parsedArguments) {
             tail += ' ';
-            tail += command.arguments;
+            io::appendWindowsArgument(tail, argument);
         }
         tail += " & call set FROST_RUN_EXIT=%^errorlevel%& echo.& call echo Process finished with exit code "
                 "%^FROST_RUN_EXIT%.& pause & call exit %^FROST_RUN_EXIT%\"";

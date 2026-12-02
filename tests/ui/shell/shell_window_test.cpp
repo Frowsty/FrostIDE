@@ -739,9 +739,10 @@ TEST(ShellWindow, RiderHeaderControlsAndQuickSwitchThemeCatalog) {
     EXPECT_EQ(popup->visibleCount(), 35);
     EXPECT_NE(popup->findChild<QLabel*>(QStringLiteral("popupFooter")), nullptr);
 
-    // Refactor and Run/Debug actions are wired in ShellMenus.
+    // Refactor and Run/Debug actions are wired in ShellMenus (unimplemented stubs are omitted).
     EXPECT_NE(window.menus().menu("&Refactor"), nullptr);
     EXPECT_NE(window.menus().action("refactor.rename"), nullptr);
+    EXPECT_EQ(window.menus().action("refactor.extractParameter"), nullptr);
     EXPECT_NE(window.menus().action("debug.toggleBreakpoint"), nullptr);
     EXPECT_NE(window.menus().action("debug.stepOver"), nullptr);
     EXPECT_NE(window.menus().action("debug.attachUnity"), nullptr);

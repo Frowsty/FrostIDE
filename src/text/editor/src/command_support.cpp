@@ -41,6 +41,17 @@ bool operator==(const EditorState& a, const EditorState& b) noexcept {
 }
 
 namespace detail {
+namespace {
+
+constexpr std::uint64_t shiftedOffset(std::uint64_t x, std::int64_t delta) noexcept {
+    return delta >= 0 ? x + static_cast<std::uint64_t>(delta) : x - static_cast<std::uint64_t>(-delta);
+}
+
+constexpr std::int64_t rawStepDelta(const RawEdit& edit) noexcept {
+    return static_cast<std::int64_t>(edit.newBytes) - static_cast<std::int64_t>(edit.range.size());
+}
+
+} // namespace
 
 std::size_t BatchBuilder::add(ByteRange range, std::string text) {
     FROST_PRE(range.begin <= range.end);
@@ -79,14 +90,61 @@ void BatchBuilder::finish() noexcept {
         kept.push_back(std::move(edit));
     }
     m_edits = std::move(kept);
-    m_shift.assign(m_edits.size(), 0);
+    const std::size_t count = m_edits.size();
+    // Layout of m_shift (3 * count entries) so map() runs in O(log count) without changing the header:
+    //   [0 .. count-1]:           cumulative shift before edit i (used by post() and map()),
+    //   [count .. 2*count-1]:     Left target (as int64_t) for offsets inside edit i,
+    //   [2*count .. 3*count-1]:   Right target (as int64_t) for offset == edit i's range.end.
+    m_shift.assign(count * 3, 0);
     m_raw.clear();
+    m_raw.reserve(count);
     std::int64_t shift = 0;
-    for (std::size_t i = 0; i < m_edits.size(); ++i) {
+    bool havePrevNonNoOp = false;
+    std::uint64_t prevNonNoOpEnd = 0;
+    std::uint64_t runStart = 0;
+    for (std::size_t i = 0; i < count; ++i) {
         const TextEdit& edit = m_edits[i];
         m_shift[i] = shift;
-        shift += static_cast<std::int64_t>(edit.text.size()) - static_cast<std::int64_t>(edit.range.size());
-        m_raw.push_back(RawEdit{edit.range, edit.text.size()});
+        const RawEdit raw{edit.range, edit.text.size()};
+        m_raw.push_back(raw);
+        const std::uint64_t begin = raw.range.begin.value();
+        const std::uint64_t end = raw.range.end.value();
+        const std::uint64_t startFinal = shiftedOffset(begin, shift);
+        if (!raw.isNoOp()) {
+            if (!havePrevNonNoOp || prevNonNoOpEnd != begin) {
+                runStart = startFinal;
+            }
+            m_shift[count + i] = static_cast<std::int64_t>(runStart);
+            prevNonNoOpEnd = end;
+            havePrevNonNoOp = true;
+        } else {
+            m_shift[count + i] =
+                static_cast<std::int64_t>((havePrevNonNoOp && prevNonNoOpEnd == begin) ? runStart : startFinal);
+        }
+        shift += rawStepDelta(raw);
+    }
+    bool hasNextNonNoOp = false;
+    std::uint64_t nextNonNoOpBegin = 0;
+    std::uint64_t nextNonNoOpEnd = 0;
+    std::uint64_t nextEndFinal = 0;
+    std::uint64_t nextRightAtEnd = 0;
+    for (std::size_t i = count; i-- > 0;) {
+        const RawEdit& raw = m_raw[i];
+        const std::uint64_t begin = raw.range.begin.value();
+        const std::uint64_t end = raw.range.end.value();
+        const std::uint64_t endFinal = shiftedOffset(begin, m_shift[i]) + raw.newBytes;
+        std::uint64_t rightAtEnd = endFinal;
+        if (hasNextNonNoOp && nextNonNoOpBegin == end) {
+            rightAtEnd = nextNonNoOpEnd > nextNonNoOpBegin ? nextEndFinal : nextRightAtEnd;
+        }
+        m_shift[2 * count + i] = static_cast<std::int64_t>(rightAtEnd);
+        if (!raw.isNoOp()) {
+            hasNextNonNoOp = true;
+            nextNonNoOpBegin = begin;
+            nextNonNoOpEnd = end;
+            nextEndFinal = endFinal;
+            nextRightAtEnd = rightAtEnd;
+        }
     }
 }
 
@@ -100,7 +158,32 @@ ByteOffset BatchBuilder::post(std::size_t id, std::uint64_t k) const noexcept {
     return ByteOffset{static_cast<std::uint64_t>(begin + m_shift[i]) + k};
 }
 
-ByteOffset BatchBuilder::map(ByteOffset offset, Bias bias) const noexcept { return mapOffset(offset, bias, m_raw); }
+ByteOffset BatchBuilder::map(ByteOffset offset, Bias bias) const noexcept {
+    const std::size_t count = m_raw.size();
+    if (count == 0) {
+        return offset;
+    }
+    const std::uint64_t y = offset.value();
+    const auto it = std::lower_bound(m_raw.begin(), m_raw.end(), y, [](const RawEdit& step, std::uint64_t value) {
+        return step.range.end.value() < value;
+    });
+    if (it == m_raw.end()) {
+        const std::size_t last = count - 1;
+        return ByteOffset{shiftedOffset(y, m_shift[last] + rawStepDelta(m_raw[last]))};
+    }
+    const auto idx = static_cast<std::size_t>(it - m_raw.begin());
+    const RawEdit& step = m_raw[idx];
+    if (step.range.begin.value() > y) {
+        return ByteOffset{shiftedOffset(y, m_shift[idx])};
+    }
+    if (bias == Bias::Left) {
+        return ByteOffset{static_cast<std::uint64_t>(m_shift[count + idx])};
+    }
+    if (y < step.range.end.value()) {
+        return ByteOffset{shiftedOffset(step.range.begin.value(), m_shift[idx]) + step.newBytes};
+    }
+    return ByteOffset{static_cast<std::uint64_t>(m_shift[2 * count + idx])};
+}
 
 std::vector<TextEdit> BatchBuilder::take() noexcept {
     std::vector<TextEdit> out;

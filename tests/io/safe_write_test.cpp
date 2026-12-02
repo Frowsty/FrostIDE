@@ -318,6 +318,46 @@ TEST(SafeWrite, CopyCandidatePreservesProtectedDacl) {
     EXPECT_EQ(read(file), "new");
 }
 
+TEST(SafeWrite, CopyCandidatePreservesInheritedAndExplicitDaclUnderTemp) {
+    // Files under %TEMP% (and directories with both inherited and explicit inheritable ACEs)
+    // carry INHERITED_ACE entries; restoring the DACL from a protected current-user temp must
+    // preserve the exact DACL bytes without duplicating inherited ACEs.
+    const std::filesystem::path tempRoot =
+        std::filesystem::temp_directory_path() / "frost-safe-write-inherited-dacl-test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(tempRoot, ec)) << ec.message();
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(root, ignored);
+        }
+    } cleanup{tempRoot};
+
+    const auto filePath = frost::io::fromStdPath(tempRoot / "app.cpp");
+    ASSERT_TRUE(filePath.has_value()) << filePath.error().describe();
+    ASSERT_TRUE(fs().writeFileAtomic(*filePath, "int main() { return 0; }\n").has_value());
+
+    const auto wide = frost::io::toWin32Path(*filePath).value();
+    const auto security = [&]() {
+        DWORD size = 0;
+        GetFileSecurityW(wide.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &size);
+        std::vector<unsigned char> result(size);
+        if (!size || !GetFileSecurityW(wide.c_str(), DACL_SECURITY_INFORMATION, result.data(), size, &size))
+            result.clear();
+        return result;
+    };
+    const auto before = security();
+    ASSERT_FALSE(before.empty());
+
+    auto saved = fs().safeWrite(*filePath, "int main() { return 1; }\n", {});
+    ASSERT_TRUE(saved.has_value()) << saved.error().describe();
+    EXPECT_EQ(saved->method, SafeWriteMethod::Replaced);
+    EXPECT_EQ(security(), before);
+    EXPECT_EQ(read(*filePath), "int main() { return 1; }\n");
+}
+
 TEST(SafeWrite, CopyCandidatePreservesLegacyDaclControlState) {
     const ScratchDir dir("safe-write-legacy-dacl");
     const std::string file = dir.join("v.txt");

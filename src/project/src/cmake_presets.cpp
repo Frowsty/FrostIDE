@@ -403,20 +403,23 @@ private:
                 merged.fields.emplace(std::string(field), value);
             }
         }
-        const auto addMap = [](std::vector<std::pair<std::string, const JsonNode*>>& into, const JsonNode* map) {
+        const auto addMap = [](std::vector<std::pair<std::string, const JsonNode*>>& into, const JsonNode* map,
+                               bool envKeys) {
             if (map == nullptr || !map->isObject()) {
                 return;
             }
             for (std::size_t i = 0; i < map->keys.size(); ++i) {
-                if (std::ranges::none_of(into, [&](const auto& entry) { return entry.first == map->keys[i]; })) {
+                if (std::ranges::none_of(into, [&](const auto& entry) {
+                        return envKeys ? sameEnvName(entry.first, map->keys[i]) : entry.first == map->keys[i];
+                    })) {
                     into.emplace_back(map->keys[i], &map->items[i]);
                 }
             }
         };
         if (kind == kConfigure) {
-            addMap(merged.cacheVariables, raw.node->find("cacheVariables"));
+            addMap(merged.cacheVariables, raw.node->find("cacheVariables"), false);
         }
-        addMap(merged.environment, raw.node->find("environment"));
+        addMap(merged.environment, raw.node->find("environment"), true);
         const std::vector<RawPreset>& raws = m_raw[kind];
         for (const std::string& parentName : inheritsOf(raw)) {
             const auto parent = std::ranges::find(raws, parentName, &RawPreset::name);
@@ -444,7 +447,8 @@ private:
                 }
             }
             for (const auto& entry : parentMerged->environment) {
-                if (std::ranges::none_of(merged.environment, [&](const auto& e) { return e.first == entry.first; })) {
+                if (std::ranges::none_of(merged.environment,
+                                         [&](const auto& e) { return sameEnvName(e.first, entry.first); })) {
                     merged.environment.push_back(entry);
                 }
             }
@@ -808,11 +812,30 @@ private:
                       .fileDir = slashes(io::parentPath(raw.file)),
                       .environment = &merged->environment};
         auto generator = stringField(*merged, "generator", macros, raw.file);
-        if (!generator) {
-            return std::unexpected(std::move(generator.error()));
+        if (generator) {
+            preset.generator = *generator;
+            macros.generator = *generator;
         }
-        preset.generator = *generator;
-        macros.generator = *generator;
+
+        // Evaluate the preset condition before validating platform-specific paths/cache variables
+        // so disabled cross-platform or hidden template presets do not fail loading the file.
+        auto isEnabled = enabled(*merged, macros, raw.file);
+        if (!isEnabled) {
+            if (preset.hidden) {
+                preset.enabled = false;
+                return preset;
+            }
+            return std::unexpected(std::move(isEnabled.error()));
+        }
+        preset.enabled = *isEnabled;
+        if (!preset.enabled) {
+            return preset;
+        }
+        if (!generator) {
+            if (!preset.hidden) {
+                return std::unexpected(std::move(generator.error()));
+            }
+        }
 
         for (const auto& [name, target] :
              {std::pair<std::string_view, std::string*>{"binaryDir", &preset.binaryDir},
@@ -820,11 +843,17 @@ private:
               std::pair<std::string_view, std::string*>{"toolchainFile", &preset.toolchainFile}}) {
             auto value = stringField(*merged, name, macros, raw.file);
             if (!value) {
+                if (preset.hidden) {
+                    continue;
+                }
                 return std::unexpected(std::move(value.error()));
             }
             if (!value->empty()) {
                 auto absolute = absolutePath(*value, m_sourceDir);
                 if (!absolute) {
+                    if (preset.hidden) {
+                        continue;
+                    }
                     return std::unexpected(error(
                         raw.file, std::format("preset '{}': \"{}\" '{}' is not a valid path", raw.name, name, *value)));
                 }
@@ -843,6 +872,9 @@ private:
             std::string text = node->isString() ? node->text : node->stringAt("value");
             auto expanded = expand(text, macros, raw.file);
             if (!expanded) {
+                if (preset.hidden) {
+                    continue;
+                }
                 return std::unexpected(std::move(expanded.error()));
             }
             *value = std::move(*expanded);
@@ -870,10 +902,16 @@ private:
             } else if (value->isString()) {
                 auto expanded = expand(value->text, macros, raw.file);
                 if (!expanded) {
+                    if (preset.hidden) {
+                        continue;
+                    }
                     return std::unexpected(std::move(expanded.error()));
                 }
                 variable.value = std::move(*expanded);
             } else {
+                if (preset.hidden) {
+                    continue;
+                }
                 return std::unexpected(error(
                     raw.file, std::format("preset '{}': cache variable '{}' is not a string or bool", raw.name, name)));
             }
@@ -902,14 +940,13 @@ private:
 
         auto environment = environmentOf(merged->environment, macros, raw.file);
         if (!environment) {
-            return std::unexpected(std::move(environment.error()));
+            if (!preset.hidden) {
+                return std::unexpected(std::move(environment.error()));
+            }
+        } else {
+            preset.environment = std::move(*environment);
         }
-        preset.environment = std::move(*environment);
 
-        auto isEnabled = enabled(*merged, macros, raw.file);
-        if (!isEnabled) {
-            return std::unexpected(std::move(isEnabled.error()));
-        }
         preset.enabled = *isEnabled && !m_vendorMacro; // cmake ignores a preset using $vendor{}.
         return preset;
     }
@@ -957,7 +994,8 @@ private:
                 return std::unexpected(std::move(configureMerged.error()));
             }
             for (const auto& entry : configureMerged->environment) {
-                if (std::ranges::none_of(out.environment, [&](const auto& e) { return e.first == entry.first; })) {
+                if (std::ranges::none_of(out.environment,
+                                         [&](const auto& e) { return sameEnvName(e.first, entry.first); })) {
                     out.environment.push_back(entry);
                 }
             }
@@ -992,25 +1030,43 @@ private:
         common(preset, raw);
         preset.configurePreset = base->configurePreset;
         const Macros macros = macrosOf(raw, *base);
+        auto isEnabled = enabled(base->merged, macros, raw.file);
+        if (!isEnabled) {
+            if (preset.hidden) {
+                preset.enabled = false;
+                return preset;
+            }
+            return std::unexpected(std::move(isEnabled.error()));
+        }
+        preset.enabled = *isEnabled;
+        if (!preset.enabled) {
+            return preset;
+        }
         auto configuration = stringField(base->merged, "configuration", macros, raw.file);
         auto targets = listField(base->merged, "targets", macros, raw.file);
         auto options = listField(base->merged, "nativeToolOptions", macros, raw.file);
         auto environment = environmentOf(base->environment, macros, raw.file);
-        auto isEnabled = enabled(base->merged, macros, raw.file);
-        if (!configuration || !targets || !options || !environment || !isEnabled) {
+        if (!preset.hidden && (!configuration || !targets || !options || !environment)) {
             return std::unexpected(!configuration ? configuration.error()
                                    : !targets     ? targets.error()
                                    : !options     ? options.error()
-                                   : !environment ? environment.error()
-                                                  : isEnabled.error());
+                                                  : environment.error());
         }
-        preset.configuration = std::move(*configuration);
-        preset.targets = std::move(*targets);
-        preset.nativeToolOptions = std::move(*options);
+        if (configuration) {
+            preset.configuration = std::move(*configuration);
+        }
+        if (targets) {
+            preset.targets = std::move(*targets);
+        }
+        if (options) {
+            preset.nativeToolOptions = std::move(*options);
+        }
         preset.jobs = intField(base->merged, "jobs");
         preset.cleanFirst = boolField(base->merged, "cleanFirst").value_or(false);
         preset.verbose = boolField(base->merged, "verbose").value_or(false);
-        preset.environment = std::move(*environment);
+        if (environment) {
+            preset.environment = std::move(*environment);
+        }
         preset.enabled = *isEnabled && !m_vendorMacro; // cmake ignores a preset using $vendor{}.
         return preset;
     }
@@ -1025,6 +1081,18 @@ private:
         common(preset, raw);
         preset.configurePreset = base->configurePreset;
         const Macros macros = macrosOf(raw, *base);
+        auto isEnabled = enabled(base->merged, macros, raw.file);
+        if (!isEnabled) {
+            if (preset.hidden) {
+                preset.enabled = false;
+                return preset;
+            }
+            return std::unexpected(std::move(isEnabled.error()));
+        }
+        preset.enabled = *isEnabled;
+        if (!preset.enabled) {
+            return preset;
+        }
         for (const auto& [name, into] :
              {std::pair<std::string_view, std::string*>{"configuration", &preset.configuration},
               std::pair<std::string_view, std::string*>{"filter.include.name", &preset.includeName},
@@ -1034,6 +1102,9 @@ private:
               std::pair<std::string_view, std::string*>{"execution.noTestsAction", &preset.noTestsAction}}) {
             auto value = stringField(base->merged, name, macros, raw.file);
             if (!value) {
+                if (preset.hidden) {
+                    continue;
+                }
                 return std::unexpected(std::move(value.error()));
             }
             *into = std::move(*value);
@@ -1044,12 +1115,11 @@ private:
         preset.outputOnFailure = boolField(base->merged, "output.outputOnFailure").value_or(false);
         auto environment = environmentOf(base->environment, macros, raw.file);
         if (!environment) {
-            return std::unexpected(std::move(environment.error()));
-        }
-        preset.environment = std::move(*environment);
-        auto isEnabled = enabled(base->merged, macros, raw.file);
-        if (!isEnabled) {
-            return std::unexpected(std::move(isEnabled.error()));
+            if (!preset.hidden) {
+                return std::unexpected(std::move(environment.error()));
+            }
+        } else {
+            preset.environment = std::move(*environment);
         }
         preset.enabled = *isEnabled && !m_vendorMacro; // cmake ignores a preset using $vendor{}.
         return preset;
@@ -1065,12 +1135,27 @@ private:
         common(preset, raw);
         preset.configurePreset = base->configurePreset;
         const Macros macros = macrosOf(raw, *base);
+        auto isEnabled = enabled(base->merged, macros, raw.file);
+        if (!isEnabled) {
+            if (preset.hidden) {
+                preset.enabled = false;
+                return preset;
+            }
+            return std::unexpected(std::move(isEnabled.error()));
+        }
+        preset.enabled = *isEnabled;
+        if (!preset.enabled) {
+            return preset;
+        }
         for (const auto& [name, into] :
              {std::pair<std::string_view, std::string*>{"packageName", &preset.packageName},
               std::pair<std::string_view, std::string*>{"packageVersion", &preset.packageVersion},
               std::pair<std::string_view, std::string*>{"packageDirectory", &preset.packageDirectory}}) {
             auto value = stringField(base->merged, name, macros, raw.file);
             if (!value) {
+                if (preset.hidden) {
+                    continue;
+                }
                 return std::unexpected(std::move(value.error()));
             }
             *into = std::move(*value);
@@ -1078,16 +1163,20 @@ private:
         auto generators = listField(base->merged, "generators", macros, raw.file);
         auto configurations = listField(base->merged, "configurations", macros, raw.file);
         auto environment = environmentOf(base->environment, macros, raw.file);
-        auto isEnabled = enabled(base->merged, macros, raw.file);
-        if (!generators || !configurations || !environment || !isEnabled) {
+        if (!preset.hidden && (!generators || !configurations || !environment)) {
             return std::unexpected(!generators       ? generators.error()
                                    : !configurations ? configurations.error()
-                                   : !environment    ? environment.error()
-                                                     : isEnabled.error());
+                                                     : environment.error());
         }
-        preset.generators = std::move(*generators);
-        preset.configurations = std::move(*configurations);
-        preset.environment = std::move(*environment);
+        if (generators) {
+            preset.generators = std::move(*generators);
+        }
+        if (configurations) {
+            preset.configurations = std::move(*configurations);
+        }
+        if (environment) {
+            preset.environment = std::move(*environment);
+        }
         preset.enabled = *isEnabled && !m_vendorMacro; // cmake ignores a preset using $vendor{}.
         return preset;
     }

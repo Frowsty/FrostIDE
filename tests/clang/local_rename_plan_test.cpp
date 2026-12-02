@@ -330,6 +330,7 @@ TEST_F(LocalRenamePlan, TestOnlyDiagnosticsObserveFrozenNamespaceAndAllBudgetBou
     process.arguments = {"--check-local-rename-planner"};
     auto result = frost::io::runToCompletion(frost::io::realProcessLauncher(), process, "", 60s);
     ASSERT_TRUE(result.has_value()) << result.error().describe();
+#ifdef FROST_CLANG_PLAN_TESTS
     ASSERT_EQ(result->exitCode, 0) << result->stdoutBytes << '\n' << result->stderrBytes;
     auto parsed = frost::rpc::parseJson(result->stdoutBytes);
     ASSERT_TRUE(parsed.has_value()) << result->stdoutBytes;
@@ -377,6 +378,9 @@ TEST_F(LocalRenamePlan, TestOnlyDiagnosticsObserveFrozenNamespaceAndAllBudgetBou
         }
     }
     EXPECT_EQ(observed, expected);
+#else
+    EXPECT_NE(result->exitCode, 0) << "Test-only --check-local-rename-planner must be disabled in non-Debug builds";
+#endif
 }
 
 } // namespace

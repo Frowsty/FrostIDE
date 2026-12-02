@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <utility>
@@ -29,23 +30,6 @@ bool validKey(std::string_view key) {
     return key.size() == 64 &&
            std::ranges::all_of(key, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
-Result<std::string> socketDirectory() {
-    std::string dir = "/tmp/frostide-ipc-" + std::to_string(geteuid());
-    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
-        return fail(ErrorCode::IoError, "cannot create IPC directory");
-    struct stat st{};
-    if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0)
-        return fail(ErrorCode::PermissionDenied, "IPC directory is not private to the current user");
-    return dir;
-}
-Result<std::string> pathFor(std::string_view key) {
-    if (!validKey(key))
-        return fail(ErrorCode::InvalidArgument, "invalid IPC key");
-    auto dir = socketDirectory();
-    if (!dir)
-        return std::unexpected(std::move(dir.error()));
-    return *dir + "/" + std::string(key);
-}
 struct Fd {
     int fd = -1;
     ~Fd() {
@@ -54,9 +38,80 @@ struct Fd {
     }
     Fd() = default;
     explicit Fd(int value) : fd(value) {}
+    Fd(Fd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
+    Fd& operator=(Fd&& other) noexcept {
+        if (this != &other) {
+            if (fd >= 0)
+                close(fd);
+            fd = std::exchange(other.fd, -1);
+        }
+        return *this;
+    }
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
 };
+struct SocketDir {
+    std::string path;
+    Fd fd;
+};
+bool isPrivateUserDirStat(const struct stat& st) noexcept {
+    return S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0;
+}
+bool isPrivateUserDir(const std::string& dir) {
+    struct stat st{};
+    return lstat(dir.c_str(), &st) == 0 && isPrivateUserDirStat(st);
+}
+Result<SocketDir> openPrivateDir(const std::string& dir) {
+    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+        return fail(ErrorCode::IoError, "cannot create IPC directory");
+    Fd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (fd.fd < 0)
+        return fail(ErrorCode::PermissionDenied, "IPC directory is not accessible or is a symbolic link");
+    struct stat st{};
+    if (fstat(fd.fd, &st) != 0 || !isPrivateUserDirStat(st))
+        return fail(ErrorCode::PermissionDenied, "IPC directory is not private to the current user");
+    return SocketDir{dir, std::move(fd)};
+}
+Result<SocketDir> socketDirectory() {
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg != nullptr && xdg[0] == '/') {
+        std::string base(xdg);
+        while (base.size() > 1 && base.back() == '/')
+            base.pop_back();
+        if (isPrivateUserDir(base))
+            return openPrivateDir(base + "/frostide-ipc");
+    }
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+        std::string base(home);
+        while (base.size() > 1 && base.back() == '/')
+            base.pop_back();
+        const std::string cache = base + "/.cache";
+        if (mkdir(cache.c_str(), 0700) != 0 && errno != EEXIST)
+            return fail(ErrorCode::IoError, "cannot create cache directory for IPC");
+        struct stat st{};
+        if (lstat(cache.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid())
+            return fail(ErrorCode::PermissionDenied, "cache directory is not owned by the current user");
+        const std::string frostDir = cache + "/frostide";
+        if (auto created = openPrivateDir(frostDir); !created)
+            return created;
+        return openPrivateDir(frostDir + "/ipc");
+    }
+    return fail(ErrorCode::IoError, "neither XDG_RUNTIME_DIR nor HOME is set to a private user directory");
+}
+// Returns the AF_UNIX address path for `name` inside pinned directory `dir`. When the full
+// filesystem path exceeds sun_path (108 bytes on Linux), binds/connects through /proc/self/fd/<dirfd>/<name>
+// so arbitrarily long $HOME or $XDG_RUNTIME_DIR paths still work without leaving the private directory.
+Result<sockaddr_un> addressFor(const SocketDir& dir, std::string_view name) {
+    std::string path = dir.path + "/" + std::string(name);
+    if (path.size() >= sizeof(sockaddr_un::sun_path))
+        path = "/proc/self/fd/" + std::to_string(dir.fd.fd) + "/" + std::string(name);
+    sockaddr_un out{};
+    if (path.size() >= sizeof(out.sun_path))
+        return fail(ErrorCode::OutOfRange, "IPC socket path exceeds AF_UNIX sun_path limit");
+    out.sun_family = AF_UNIX;
+    std::memcpy(out.sun_path, path.data(), path.size());
+    out.sun_path[path.size()] = '\0';
+    return out;
+}
 using Deadline = std::chrono::steady_clock::time_point;
 bool waitFd(int fd, short events, Deadline deadline) {
     for (;;) {
@@ -108,15 +163,10 @@ Result<std::string> getFrame(int fd, Deadline deadline, std::size_t limit) {
         return fail(ErrorCode::Timeout, "IPC read timed out");
     return result;
 }
-sockaddr_un address(std::string_view path) {
-    sockaddr_un out{};
-    out.sun_family = AF_UNIX;
-    std::memcpy(out.sun_path, path.data(), path.size());
-    return out;
-}
 } // namespace
 struct LocalIpcOwner::Impl {
-    std::string path;
+    SocketDir dir;
+    std::string name;
     Fd lock;
     Fd listener;
     std::jthread thread;
@@ -124,12 +174,16 @@ struct LocalIpcOwner::Impl {
 LocalIpcOwner::LocalIpcOwner(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
 LocalIpcOwner::~LocalIpcOwner() { stop(); }
 Result<std::unique_ptr<LocalIpcOwner>> LocalIpcOwner::claim(std::string_view key) {
-    auto path = pathFor(key);
-    if (!path)
-        return std::unexpected(std::move(path.error()));
+    if (!validKey(key))
+        return fail(ErrorCode::InvalidArgument, "invalid IPC key");
+    auto dir = socketDirectory();
+    if (!dir)
+        return std::unexpected(std::move(dir.error()));
     auto impl = std::make_unique<Impl>();
-    impl->path = *path;
-    impl->lock.fd = open((impl->path + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    impl->dir = std::move(*dir);
+    impl->name = std::string(key);
+    const std::string lockName = impl->name + ".lock";
+    impl->lock.fd = openat(impl->dir.fd.fd, lockName.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (impl->lock.fd < 0)
         return fail(ErrorCode::IoError, "cannot open IPC owner lock");
     if (flock(impl->lock.fd, LOCK_EX | LOCK_NB) != 0)
@@ -142,10 +196,12 @@ Result<void> LocalIpcOwner::start(Handler handler) {
     m_impl->listener.fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (m_impl->listener.fd < 0)
         return fail(ErrorCode::IoError, "cannot create local socket");
-    (void)unlink(m_impl->path.c_str()); // Owner lock excludes another live server.
-    auto addr = address(m_impl->path);
-    if (bind(m_impl->listener.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        chmod(m_impl->path.c_str(), 0600) != 0 || listen(m_impl->listener.fd, 8) != 0)
+    (void)unlinkat(m_impl->dir.fd.fd, m_impl->name.c_str(), 0); // Owner lock excludes another live server.
+    auto addr = addressFor(m_impl->dir, m_impl->name);
+    if (!addr)
+        return std::unexpected(std::move(addr.error()));
+    if (bind(m_impl->listener.fd, reinterpret_cast<sockaddr*>(&*addr), sizeof(*addr)) != 0 ||
+        fchmodat(m_impl->dir.fd.fd, m_impl->name.c_str(), 0600, 0) != 0 || listen(m_impl->listener.fd, 8) != 0)
         return fail(ErrorCode::IoError, "cannot start local socket");
     auto* impl = m_impl.get();
     impl->thread = std::jthread([impl, handler = std::move(handler)](const std::stop_token& stop) {
@@ -187,22 +243,27 @@ void LocalIpcOwner::stop() noexcept {
     if (m_impl->listener.fd >= 0) {
         close(m_impl->listener.fd);
         m_impl->listener.fd = -1;
-        (void)unlink(m_impl->path.c_str());
+        if (m_impl->dir.fd.fd >= 0)
+            (void)unlinkat(m_impl->dir.fd.fd, m_impl->name.c_str(), 0);
     }
 }
 Result<std::string> requestLocalIpc(std::string_view key, std::string_view request, std::chrono::milliseconds timeout) {
     if (request.size() > kMaxPayload || timeout <= 0ms)
         return fail(ErrorCode::InvalidArgument, "invalid IPC request or timeout");
-    auto path = pathFor(key);
-    if (!path)
-        return std::unexpected(std::move(path.error()));
+    if (!validKey(key))
+        return fail(ErrorCode::InvalidArgument, "invalid IPC key");
+    auto dir = socketDirectory();
+    if (!dir)
+        return std::unexpected(std::move(dir.error()));
     auto deadline = std::chrono::steady_clock::now() + timeout;
-    auto addr = address(*path);
+    auto addr = addressFor(*dir, key);
+    if (!addr)
+        return std::unexpected(std::move(addr.error()));
     while (std::chrono::steady_clock::now() < deadline) {
         Fd client(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
         if (client.fd < 0)
             return fail(ErrorCode::IoError, "cannot create local socket");
-        int result = connect(client.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        int result = connect(client.fd, reinterpret_cast<sockaddr*>(&*addr), sizeof(*addr));
         if (result == 0 || (errno == EINPROGRESS && waitFd(client.fd, POLLOUT, deadline))) {
             int error = 0;
             socklen_t len = sizeof(error);

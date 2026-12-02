@@ -8,8 +8,6 @@
 #include "frost/core/mutex.hpp"
 #include "frost/io/path.hpp"
 
-#include "environment.hpp"
-
 #include <algorithm>
 #include <array>
 #include <format>
@@ -74,21 +72,14 @@ private:
     bool m_afterCr = false;
 };
 
-// The default core.hooksPath of restricted mode: <temp>/frost-git-no-hooks (never created).
+// The default core.hooksPath of restricted mode: the platform null device, which is never a
+// directory and cannot be pre-created or populated by another local user.
 std::string defaultNoHooksDirectory() {
 #ifdef _WIN32
-    std::string temp = detail::environmentVariable("TEMP");
-    if (temp.empty()) {
-        temp = "C:\\Windows\\Temp";
-    }
+    return "NUL";
 #else
-    std::string temp = detail::environmentVariable("TMPDIR");
-    if (temp.empty()) {
-        temp = "/tmp";
-    }
+    return "/dev/null";
 #endif
-    auto joined = io::joinPath(temp, "frost-git-no-hooks");
-    return joined ? std::move(*joined) : temp;
 }
 
 bool contains(std::string_view text, std::string_view needle) { return text.find(needle) != std::string_view::npos; }
@@ -141,8 +132,16 @@ io::ProcessSpec GitRunner::processSpec(const GitInvocation& invocation) const {
     spec.executable = m_gitPath;
     spec.arguments = {"--no-pager", "-c", "core.quotepath=false", "-c", "color.ui=false"};
     if (!trusted()) {
+        const std::string hooksPath =
+            m_options.noHooksDirectory.empty() ? defaultNoHooksDirectory() : m_options.noHooksDirectory;
         spec.arguments.insert(spec.arguments.end(),
-                              {"-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + m_options.noHooksDirectory});
+                              {"-c", "core.fsmonitor=false",    "-c", "core.hooksPath=" + hooksPath,
+                               "-c", "log.showSignature=false", "-c", "gpg.program=",
+                               "-c", "gpg.openpgp.program=",    "-c", "gpg.x509.program=",
+                               "-c", "gpg.ssh.program=",        "-c", "diff.external=",
+                               "-c", "core.sshCommand=false",   "-c", "core.askPass=",
+                               "-c", "credential.helper=",      "-c", "core.gitProxy=",
+                               "-c", "protocol.ext.allow=never"});
     }
     spec.arguments.insert(spec.arguments.end(), invocation.arguments.begin(), invocation.arguments.end());
     spec.workingDirectory = invocation.workingDirectory;

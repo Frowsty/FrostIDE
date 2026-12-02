@@ -96,19 +96,6 @@ ssize_t writeWithoutSigpipe(int fd, const char* data, std::size_t size, int& err
     return done;
 }
 
-// Waits until `fd` is ready for `events` (forever). Returns 0 or an errno value.
-int pollOne(int fd, short events) noexcept {
-    pollfd entry{fd, events, 0};
-    for (;;) {
-        if (::poll(&entry, 1, -1) >= 0) {
-            return 0;
-        }
-        if (errno != EINTR) {
-            return errno;
-        }
-    }
-}
-
 ExitStatus statusFromSiginfo(const siginfo_t& info) noexcept {
     if (info.si_code == CLD_EXITED) {
         return ExitStatus{info.si_status, 0};
@@ -236,6 +223,7 @@ public:
         : m_pid(pid), m_ownGroup(ownGroup), m_pidfd(detail::openPidfd(pid)), m_in(std::move(in)), m_out(std::move(out)),
           m_err(std::move(err)) {
         std::tie(m_abandonRead, m_abandonWrite) = makeWakePipe();
+        std::tie(m_abandonStdinRead, m_abandonStdinWrite) = makeWakePipe();
     }
 
     ~PosixProcess() override {
@@ -265,7 +253,13 @@ public:
         if (!m_in.valid()) {
             return fail(ErrorCode::InvalidArgument, "stdin is not an open pipe");
         }
+        if (m_stdinAbandoned.load(std::memory_order_acquire)) {
+            return fail(ErrorCode::Cancelled, "writeStdin: stdin was abandoned");
+        }
         while (!bytes.empty()) {
+            if (m_stdinAbandoned.load(std::memory_order_acquire)) {
+                return fail(ErrorCode::Cancelled, "writeStdin: stdin was abandoned");
+            }
             int error = 0;
             const ssize_t done = writeWithoutSigpipe(m_in.get(), bytes.data(), bytes.size(), error);
             if (done >= 0) {
@@ -273,8 +267,11 @@ public:
                 continue;
             }
             if (error == EAGAIN) {
-                if (const int pollError = pollOne(m_in.get(), POLLOUT); pollError != 0) {
-                    return std::unexpected(errnoError(pollError, "writeStdin: poll"));
+                std::array<pollfd, 2> entries{pollfd{m_in.get(), POLLOUT, 0},
+                                              pollfd{m_abandonStdinRead.get(), POLLIN, 0}};
+                const nfds_t count = m_abandonStdinRead.valid() ? 2 : 1;
+                if (::poll(entries.data(), count, -1) < 0 && errno != EINTR) {
+                    return std::unexpected(errnoError(errno, "writeStdin: poll"));
                 }
                 continue;
             }
@@ -340,6 +337,14 @@ public:
         if (m_abandonWrite.valid()) {
             const char wake = 1;
             static_cast<void>(::write(m_abandonWrite.get(), &wake, 1)); // Full or failed: already awake.
+        }
+    }
+
+    void abandonStdin() noexcept override {
+        m_stdinAbandoned.store(true, std::memory_order_release);
+        if (m_abandonStdinWrite.valid()) {
+            const char wake = 1;
+            static_cast<void>(::write(m_abandonStdinWrite.get(), &wake, 1)); // Full or failed: already awake.
         }
     }
 
@@ -455,6 +460,10 @@ private:
     UniqueFd m_abandonRead;
     UniqueFd m_abandonWrite;
     std::atomic<bool> m_abandoned{false};
+    // abandonStdin() writes a byte here to wake a blocked writer; never drained, so it stays readable.
+    UniqueFd m_abandonStdinRead;
+    UniqueFd m_abandonStdinWrite;
+    std::atomic<bool> m_stdinAbandoned{false};
     std::atomic<bool> m_released{false}; // releaseContainer(): the destructor leaves the group running.
     Mutex m_mutex;
     std::optional<ExitStatus> m_status FROST_GUARDED_BY(m_mutex);

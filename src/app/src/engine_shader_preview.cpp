@@ -11,6 +11,7 @@
 
 #include "engine_integration_internal.hpp"
 #include "engine_shader_language_requester.hpp"
+#include <QCoreApplication>
 #include <QDialog>
 #include <QDir>
 #include <QFileDialog>
@@ -177,10 +178,11 @@ Result<void> EngineIntegration::shaderPreview(bool preview, std::string absolute
     impl.background([self, fs, epoch, sessionEpoch, revision, root, logicalRoot, ticket, absolutePath, overlay, images,
                      preview] {
         auto prepared = prepare(*fs, root, absolutePath, overlay, preview);
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, epoch, sessionEpoch, revision, root, logicalRoot, ticket, absolutePath, overlay, images, preview,
              prepared = std::move(prepared)]() mutable {
                 if (!self)
@@ -245,10 +247,11 @@ Result<void> EngineIntegration::shaderPreview(bool preview, std::string absolute
                                 if (!bytes || io::sha256Hex(*bytes) != prepared.hash)
                                     valid = fail(ErrorCode::Busy, "Asset changed since request");
                             }
-                            if (!self)
+                            QCoreApplication* app = QCoreApplication::instance();
+                            if (app == nullptr)
                                 return;
                             QMetaObject::invokeMethod(
-                                self.data(),
+                                app,
                                 [self, epoch, sessionEpoch, revision, root, logicalRoot, ticket, absolutePath, overlay,
                                  images, preview, prepared, valid = std::move(valid),
                                  diagnostics = std::move(diagnostics), image = std::move(image)]() mutable {

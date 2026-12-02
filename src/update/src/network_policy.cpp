@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <optional>
 
 namespace frost::update {
 namespace {
@@ -72,6 +74,8 @@ Result<ParsedHttpUrl> parseAndValidateHttpUrl(std::string_view url, bool allowHt
         const auto byte = static_cast<unsigned char>(ch);
         if (byte <= 0x20U || byte == 0x7FU)
             return fail(ErrorCode::InvalidArgument, "HTTP URL contains control characters or spaces");
+        if (ch == '\\')
+            return fail(ErrorCode::InvalidArgument, "HTTP URL must not contain backslashes");
         if (ch == '#')
             return fail(ErrorCode::PermissionDenied, "HTTP URL fragments are not permitted");
     }
@@ -324,14 +328,94 @@ Result<HttpResponse> PolicyGatedHttpClient::request(const HttpRequest& req) {
     if (auto permitted = m_policy.checkAndRequestConsent(req.url, m_purpose); !permitted)
         return std::unexpected(permitted.error());
     m_transportRequests.fetch_add(1, std::memory_order_relaxed);
-    return m_transport.request(wrapRequestPolicy(req));
+    HttpRequest current = wrapRequestPolicy(req);
+    if (current.headers.empty() || current.maxRedirects == 0)
+        return m_transport.request(current);
+
+    auto initialOrigin = parseAndValidateHttpUrl(current.url, current.allowHttpLoopbackForTests);
+    if (!initialOrigin)
+        return m_transport.request(current);
+
+    const auto deadline = std::chrono::steady_clock::now() + current.timeout;
+    const auto callerValidator = req.redirectValidator;
+    unsigned hopsUsed = 0;
+    std::optional<std::string> crossOriginTarget;
+    current.redirectValidator = [&](std::string_view targetUrl) -> bool {
+        if (callerValidator && !callerValidator(targetUrl))
+            return false;
+        ++hopsUsed;
+        auto target = parseAndValidateHttpUrl(targetUrl, current.allowHttpLoopbackForTests);
+        if (target && (target->scheme != initialOrigin->scheme || target->host != initialOrigin->host ||
+                       target->port != initialOrigin->port)) {
+            crossOriginTarget = std::string(targetUrl);
+            return false;
+        }
+        return true;
+    };
+
+    auto response = m_transport.request(current);
+    if (response || !crossOriginTarget)
+        return response;
+
+    // Cross-origin redirect: strip all auth and custom headers before continuing to the new origin.
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+        return fail(ErrorCode::Timeout, "HTTP request timed out");
+    HttpRequest stripped = wrapRequestPolicy(req);
+    stripped.url = std::move(*crossOriginTarget);
+    stripped.headers.clear();
+    stripped.maxRedirects = hopsUsed < req.maxRedirects ? (req.maxRedirects - hopsUsed) : 0U;
+    stripped.timeout = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    if (stripped.timeout.count() <= 0)
+        stripped.timeout = std::chrono::milliseconds{1};
+    return m_transport.request(stripped);
 }
 
 Result<HttpResponse> PolicyGatedHttpClient::download(const HttpRequest& req, const HttpStreamSink& sink) {
     if (auto permitted = m_policy.checkAndRequestConsent(req.url, m_purpose); !permitted)
         return std::unexpected(permitted.error());
     m_transportRequests.fetch_add(1, std::memory_order_relaxed);
-    return m_transport.download(wrapRequestPolicy(req), sink);
+    HttpRequest current = wrapRequestPolicy(req);
+    if (current.headers.empty() || current.maxRedirects == 0)
+        return m_transport.download(current, sink);
+
+    auto initialOrigin = parseAndValidateHttpUrl(current.url, current.allowHttpLoopbackForTests);
+    if (!initialOrigin)
+        return m_transport.download(current, sink);
+
+    const auto deadline = std::chrono::steady_clock::now() + current.timeout;
+    const auto callerValidator = req.redirectValidator;
+    unsigned hopsUsed = 0;
+    std::optional<std::string> crossOriginTarget;
+    current.redirectValidator = [&](std::string_view targetUrl) -> bool {
+        if (callerValidator && !callerValidator(targetUrl))
+            return false;
+        ++hopsUsed;
+        auto target = parseAndValidateHttpUrl(targetUrl, current.allowHttpLoopbackForTests);
+        if (target && (target->scheme != initialOrigin->scheme || target->host != initialOrigin->host ||
+                       target->port != initialOrigin->port)) {
+            crossOriginTarget = std::string(targetUrl);
+            return false;
+        }
+        return true;
+    };
+
+    auto response = m_transport.download(current, sink);
+    if (response || !crossOriginTarget)
+        return response;
+
+    // Cross-origin redirect: strip all auth and custom headers before continuing to the new origin.
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+        return fail(ErrorCode::Timeout, "HTTP request timed out");
+    HttpRequest stripped = wrapRequestPolicy(req);
+    stripped.url = std::move(*crossOriginTarget);
+    stripped.headers.clear();
+    stripped.maxRedirects = hopsUsed < req.maxRedirects ? (req.maxRedirects - hopsUsed) : 0U;
+    stripped.timeout = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    if (stripped.timeout.count() <= 0)
+        stripped.timeout = std::chrono::milliseconds{1};
+    return m_transport.download(stripped, sink);
 }
 
 } // namespace frost::update

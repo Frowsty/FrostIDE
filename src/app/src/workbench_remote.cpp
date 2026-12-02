@@ -17,6 +17,7 @@
 
 #include "cmake_integration.hpp"
 #include "remote_dialogs.hpp"
+#include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QHeaderView>
@@ -362,9 +363,14 @@ public:
 
 private:
     void post() {
-        if (m_context)
+        if (QCoreApplication* app = QCoreApplication::instance())
             QMetaObject::invokeMethod(
-                m_context.data(), [self = shared_from_this()] { self->drain(); }, Qt::QueuedConnection);
+                app,
+                [self = shared_from_this()] {
+                    if (self->m_context)
+                        self->drain();
+                },
+                Qt::QueuedConnection);
     }
     void drain() {
         std::deque<std::pair<build::RunStream, std::string>> batch;
@@ -685,9 +691,9 @@ void Workbench::showWslCMake() {
             return;
         const auto diagnostic = view->rows[static_cast<std::size_t>(row)];
         auto result = [self, owner, root, diagnostic](Result<std::string> local) {
-            if (self)
+            if (QCoreApplication* app = QCoreApplication::instance())
                 QMetaObject::invokeMethod(
-                    self.data(),
+                    app,
                     [=] {
                         if (self && owner && self->m_projectRoot == root && local)
                             self->openLocation(q(*local), diagnostic.line, std::max(1, diagnostic.column));
@@ -733,9 +739,9 @@ void Workbench::showWslCMake() {
             view->feed(channel, text);
     };
     auto done = [self, owner, statusGuard, stopGuard, view, generation](Result<build::RunExit> result) {
-        if (self)
+        if (QCoreApplication* app = QCoreApplication::instance())
             QMetaObject::invokeMethod(
-                self.data(),
+                app,
                 [=] {
                     if (!self || self->m_remoteBuildGeneration != generation)
                         return;

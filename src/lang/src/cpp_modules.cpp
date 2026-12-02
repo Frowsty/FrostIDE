@@ -7,7 +7,15 @@
 #include "frost/project/cmake_compile_database.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <format>
 #include <set>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 namespace frost::lang {
 namespace {
 constexpr std::size_t maxDatabaseBytes = 32U * 1024U * 1024U;
@@ -62,7 +70,14 @@ Result<std::string> absoluteModuleOutput(std::string_view directory, std::string
     return io::normalizePath(*joined);
 }
 
-Result<std::string> compileOutput(const Json& command, std::string_view directory,
+std::string defaultMsvcObjectName(std::string_view file) {
+    const std::string_view name = io::fileName(file);
+    const std::size_t dot = name.find_last_of('.');
+    const std::string_view stem = (dot != std::string_view::npos && dot > 0) ? name.substr(0, dot) : name;
+    return std::string(stem) + ".obj";
+}
+
+Result<std::string> compileOutput(const Json& command, std::string_view directory, std::string_view file,
                                   const std::vector<std::string>& arguments) {
     const auto compilerPath = documentKey(arguments.front());
     const auto compiler = io::fileName(compilerPath);
@@ -81,13 +96,20 @@ Result<std::string> compileOutput(const Json& command, std::string_view director
             continue;
         }
         const std::string_view option = clMode ? (arg.starts_with('-') ? "-Fo" : "/Fo") : "-o";
-        if (arg != option && !(clMode && arg.starts_with(option)))
+        if (arg != option && !arg.starts_with(option))
             continue;
         if (!output.empty() || (arg == option && i + 1 == arguments.size()))
             return fail(ErrorCode::Corrupt, "Ambiguous module compiler output arguments");
         output = arg == option ? std::string_view(arguments[++i]) : arg.substr(option.size());
         if (output.empty())
             return fail(ErrorCode::Corrupt, "Module compiler output argument is empty");
+    }
+    std::string synthesizedOutput;
+    if (clMode && (output.empty() || output.ends_with('/') || output.ends_with('\\'))) {
+        if (!command.find("output")) {
+            synthesizedOutput = std::string(output) + defaultMsvcObjectName(file);
+            output = synthesizedOutput;
+        }
     }
     if (command.find("output")) {
         const auto* explicitOutput = textMember(command, "output");
@@ -125,7 +147,7 @@ Result<ModuleScannerDatabase> scannerDatabase(std::string_view original) {
         auto args = compileArguments(command);
         if (!args)
             return std::unexpected(args.error());
-        auto output = compileOutput(command, *directory, *args);
+        auto output = compileOutput(command, *directory, *file, *args);
         if (!output)
             return std::unexpected(output.error());
         if (!result.outputs.insert(documentKey(*output)).second)
@@ -284,20 +306,36 @@ Result<CppModuleGraph> scanCppModules(io::IProcessLauncher& launcher, io::IFileS
     if (auto pinned = validateCppModuleScannerVersion(versionText); !pinned)
         return std::unexpected(pinned.error());
     // The P1689 driver takes primary-output from the JSON field, including when -o or /Fo is present.
-    // Keep the original bytes for admission and freshness, and stage the scanner's explicit output separately.
-    auto scannerPath = io::joinPath(io::parentPath(request.privateDatabasePath), "compile_commands.p1689.json");
-    if (!scannerPath)
-        return std::unexpected(scannerPath.error());
-    auto exists = fs.exists(*scannerPath);
-    if (!exists)
-        return std::unexpected(exists.error());
-    if (*exists)
+    // Keep the original bytes for admission and freshness, and stage the scanner's explicit output
+    // in a unique temporary file cleaned up by RAII so crashes never poison subsequent scans.
+    static std::atomic<std::uint64_t> scanSequence{0};
+#ifdef _WIN32
+    const auto pid = static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<std::uint64_t>(getpid());
+#endif
+    std::string scannerPath;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::uint64_t seq = scanSequence.fetch_add(1, std::memory_order_relaxed);
+        auto candidate = io::joinPath(io::parentPath(request.privateDatabasePath),
+                                      std::format("compile_commands.p1689.{}.{}.json", pid, seq));
+        if (!candidate)
+            return std::unexpected(candidate.error());
+        auto exists = fs.exists(*candidate);
+        if (!exists)
+            return std::unexpected(exists.error());
+        if (!*exists) {
+            scannerPath = std::move(*candidate);
+            break;
+        }
+    }
+    if (scannerPath.empty())
         return fail(ErrorCode::AlreadyExists, "Module scanner database path is already in use");
-    if (auto written = fs.writeFileAtomic(*scannerPath, database->bytes); !written)
+    if (auto written = fs.writeFileAtomic(scannerPath, database->bytes); !written)
         return std::unexpected(written.error());
-    const RemoveScannerDatabase cleanup{fs, *scannerPath};
+    const RemoveScannerDatabase cleanup{fs, scannerPath};
     const auto validateScannerDatabase = [&]() -> Result<void> {
-        auto bytes = fs.readFileSnapshot(*scannerPath, maxDatabaseBytes);
+        auto bytes = fs.readFileSnapshot(scannerPath, maxDatabaseBytes);
         if (!bytes)
             return std::unexpected(bytes.error());
         if (*bytes != database->bytes)
@@ -308,7 +346,7 @@ Result<CppModuleGraph> scanCppModules(io::IProcessLauncher& launcher, io::IFileS
         return std::unexpected(current.error());
     if (auto current = validateScannerDatabase(); !current)
         return std::unexpected(current.error());
-    spec.arguments = {"-format=p1689", "-compilation-database=" + *scannerPath};
+    spec.arguments = {"-format=p1689", "-compilation-database=" + scannerPath};
     auto result = io::runToCompletion(launcher, spec, "", request.timeout, request.stop);
     if (!result)
         return std::unexpected(result.error());

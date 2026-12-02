@@ -304,14 +304,8 @@ TEST(ClangdE2E, GeneratedDatabaseLeaseWaitsForCopiesAndConfirmedExit) {
     EXPECT_TRUE(fs.exists(file).value_or(false));
     copy.generatedLease.reset();
     retirement->waitForIdle();
-    if constexpr (kWindows) {
-        EXPECT_FALSE(fs.exists(file).value_or(true));
-        EXPECT_FALSE(fs.exists(directory).value_or(true));
-    } else {
-        EXPECT_TRUE(fs.exists(file).value_or(false));
-        ASSERT_TRUE(fs.removeFile(file));
-        ASSERT_TRUE(fs.removeDirectory(directory));
-    }
+    EXPECT_FALSE(fs.exists(file).value_or(true));
+    EXPECT_FALSE(fs.exists(directory).value_or(true));
 
     ASSERT_TRUE(fs.createDirectories(directory));
     ASSERT_TRUE(fs.writeFileAtomic(file, "[]"));
@@ -330,12 +324,7 @@ TEST(ClangdE2E, GeneratedDatabaseLeaseWaitsForCopiesAndConfirmedExit) {
                                                                        std::vector<std::string>{}, retirement);
     owned.reset();
     retirement->waitForIdle();
-    if constexpr (kWindows)
-        EXPECT_FALSE(fs.exists(file).value_or(true));
-    else {
-        EXPECT_TRUE(fs.exists(file).value_or(false));
-        ASSERT_TRUE(fs.removeFile(file));
-    }
+    EXPECT_FALSE(fs.exists(file).value_or(true));
     EXPECT_TRUE(fs.exists(unknown).value_or(false));
     EXPECT_TRUE(fs.exists(directory).value_or(false));
     ASSERT_TRUE(fs.removeFile(unknown));
@@ -343,10 +332,7 @@ TEST(ClangdE2E, GeneratedDatabaseLeaseWaitsForCopiesAndConfirmedExit) {
                                                                        std::vector<std::string>{}, retirement);
     empty.reset();
     retirement->waitForIdle();
-    if constexpr (kWindows)
-        EXPECT_FALSE(fs.exists(directory).value_or(true));
-    else
-        EXPECT_TRUE(fs.exists(directory).value_or(false));
+    EXPECT_FALSE(fs.exists(directory).value_or(true));
     const std::string boundaryFile = scratch.join("compile_commands.json");
     ASSERT_TRUE(fs.writeFileAtomic(boundaryFile, "keep"));
     auto boundary = std::make_shared<frost::lang::GeneratedCommandsLease>(fs, scratch.path(), scratch.path(),
@@ -392,7 +378,7 @@ TEST(ClangdE2E, GeneratedDatabaseSurvivesRealClangdUntilLastLocationReleased) {
     EXPECT_TRUE(fs.exists(file).value_or(false));
     location.generatedLease.reset();
     retirement->waitForIdle();
-    EXPECT_EQ(fs.exists(file).value_or(!kWindows), !kWindows);
+    EXPECT_FALSE(fs.exists(file).value_or(true));
 }
 
 TEST(ClangdE2E, GeneratedDatabaseCleanupRefusesLinkedAncestor) {
@@ -457,7 +443,7 @@ TEST(ClangdE2E, GeneratedSiblingDirectoriesRetireOnlyAfterBothLeases) {
     EXPECT_TRUE(fs.exists(scratch.join("generation/right/compile_commands.json")).value_or(false));
     second.reset();
     retirement->waitForIdle();
-    EXPECT_EQ(fs.exists(root).value_or(!kWindows), !kWindows);
+    EXPECT_FALSE(fs.exists(root).value_or(true));
 }
 
 TEST(ClangdE2E, GeneratedCleanupRetainsWhenRetirementAuthorityClosed) {
@@ -479,9 +465,6 @@ TEST(ClangdE2E, GeneratedCleanupRetainsWhenRetirementAuthorityClosed) {
 }
 
 TEST(ClangdE2E, GeneratedCleanupRunsOffLastReleaseThread) {
-#ifndef _WIN32
-    GTEST_SKIP() << "handle-bound deletion is implemented on Windows";
-#else
     frost::test::ScratchDir scratch("generated-retirement-thread");
     Env env;
     ASSERT_TRUE(env.ok());
@@ -499,7 +482,6 @@ TEST(ClangdE2E, GeneratedCleanupRunsOffLastReleaseThread) {
     retirement->waitForIdle();
     EXPECT_NE(cleaning, std::thread::id{});
     EXPECT_NE(cleaning, releasing);
-#endif
 }
 
 TEST(ClangdE2E, GeneratedCleanupRetainsOnPendingOpenWithoutBlocking) {

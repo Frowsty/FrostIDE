@@ -11,7 +11,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <latch>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -142,6 +145,87 @@ TEST(TerminalSession, StartFailsWhenTheLauncherDoes) {
     launcher.failNext();
     auto session = TerminalSession::start(launcher, frost::term::ptyProcessSpec("/bin/fake"), PtySize{40, 10}, 100, {});
     EXPECT_FALSE(session.has_value());
+}
+
+TEST(TerminalSession, ConcurrentCloseSerializesAndWaitsForTeardown) {
+    struct Shared {
+        std::latch closeEntered{1};
+        std::latch allowFinish{1};
+        std::atomic<bool> teardownDone{false};
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool closed = false;
+    };
+    auto shared = std::make_shared<Shared>();
+
+    class SlowClosePty final : public frost::term::IPty {
+    public:
+        explicit SlowClosePty(std::shared_ptr<Shared> s) : m_shared(std::move(s)) {}
+        frost::io::ProcessId pid() const noexcept override { return 42; }
+        frost::Result<void> write(std::string_view) override { return {}; }
+        frost::Result<std::size_t> read(std::span<char>) override {
+            std::unique_lock lock(m_shared->mutex);
+            m_shared->cv.wait(lock, [this] { return m_shared->closed; });
+            return std::size_t{0};
+        }
+        frost::Result<void> resize(PtySize) override { return {}; }
+        frost::Result<frost::io::ExitStatus> wait(std::optional<frost::IClock::Duration>) override {
+            std::unique_lock lock(m_shared->mutex);
+            m_shared->cv.wait(lock, [this] { return m_shared->closed; });
+            return frost::io::ExitStatus{.exitCode = frost::io::kTerminatedExitCode, .signal = 0};
+        }
+        frost::Result<std::vector<frost::io::ContainedProcess>> containedProcesses() override { return {}; }
+        void close() noexcept override {
+            if (!m_firstClose.exchange(true, std::memory_order_acq_rel)) {
+                m_shared->closeEntered.count_down();
+                m_shared->allowFinish.wait();
+                {
+                    std::lock_guard lock(m_shared->mutex);
+                    m_shared->closed = true;
+                }
+                m_shared->cv.notify_all();
+                m_shared->teardownDone.store(true, std::memory_order_release);
+            }
+        }
+
+    private:
+        std::shared_ptr<Shared> m_shared;
+        std::atomic<bool> m_firstClose{false};
+    };
+
+    class SlowCloseLauncher final : public frost::term::IPtyLauncher {
+    public:
+        explicit SlowCloseLauncher(std::shared_ptr<Shared> s) : m_shared(std::move(s)) {}
+        frost::Result<std::unique_ptr<frost::term::IPty>> open(const frost::io::ProcessSpec&, PtySize) override {
+            return std::make_unique<SlowClosePty>(m_shared);
+        }
+
+    private:
+        std::shared_ptr<Shared> m_shared;
+    };
+
+    SlowCloseLauncher launcher(shared);
+    auto session = TerminalSession::start(launcher, frost::term::ptyProcessSpec("/bin/fake"), PtySize{40, 10}, 100, {});
+    ASSERT_TRUE(session.has_value());
+
+    std::thread first([&] { (*session)->close(); });
+    shared->closeEntered.wait();
+
+    std::atomic<bool> secondReturned{false};
+    std::thread second([&] {
+        (*session)->close();
+        secondReturned.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(30ms);
+    EXPECT_FALSE(secondReturned.load(std::memory_order_acquire));
+
+    shared->allowFinish.count_down();
+    first.join();
+    second.join();
+
+    EXPECT_TRUE(shared->teardownDone.load(std::memory_order_acquire));
+    EXPECT_TRUE(secondReturned.load(std::memory_order_acquire));
 }
 
 } // namespace

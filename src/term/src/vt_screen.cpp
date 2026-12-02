@@ -312,6 +312,9 @@ struct VtScreen::Impl {
         .sos = nullptr,
     };
 
+    static constexpr std::size_t kMaxPendingQueries = 64;
+    static constexpr std::size_t kMaxTitleBytes = 4096;
+
     static int observeText(const char*, std::size_t length, void*) { return static_cast<int>(length); }
     static int observeCsi(const char* leader, const long args[], int count, const char* intermediate, char command,
                           void* user) {
@@ -322,6 +325,9 @@ struct VtScreen::Impl {
             const unsigned arg =
                 count > 0 && !CSI_ARG_IS_MISSING(args[0]) ? static_cast<unsigned>(CSI_ARG(args[0])) : 0U;
             if (prefix == "?" && count == 1 && CSI_ARG_IS_MISSING(args[0])) {
+                if (self.keyboardQueries.size() >= kMaxPendingQueries) {
+                    self.keyboardQueries.pop_front();
+                }
                 self.keyboardQueries.push_back(self.keyboardFlags());
                 return 1;
             }
@@ -357,6 +363,9 @@ struct VtScreen::Impl {
         if (leader != nullptr && std::string_view(leader) == "?" && intermediate != nullptr &&
             std::string_view(intermediate) == "$" && command == 'p' && count == 1 && !CSI_ARG_IS_MISSING(args[0]) &&
             CSI_ARG(args[0]) == 9001) {
+            if (self.win32Queries.size() >= kMaxPendingQueries) {
+                self.win32Queries.pop_front();
+            }
             self.win32Queries.push_back(self.win32Input);
             return 1;
         }
@@ -462,7 +471,10 @@ struct VtScreen::Impl {
             if (fragment.initial) {
                 impl.titleBuffer.clear();
             }
-            impl.titleBuffer.append(fragment.str, fragment.len);
+            if (impl.titleBuffer.size() < kMaxTitleBytes && fragment.str != nullptr && fragment.len > 0) {
+                const std::size_t room = kMaxTitleBytes - impl.titleBuffer.size();
+                impl.titleBuffer.append(fragment.str, std::min(fragment.len, room));
+            }
             if (fragment.final) {
                 self.m_title = impl.titleBuffer;
                 self.m_events.titleChanged = true;
@@ -798,25 +810,30 @@ void VtScreen::sendChar(char32_t character, KeyMods mods) {
 void VtScreen::sendText(std::string_view utf8) { m_impl->output.append(utf8); }
 
 void VtScreen::paste(std::string_view utf8) {
+    // A pasted end marker would let the clipboard end the bracket early and run what follows.
+    // Strip in a single O(N) stack pass so nested markers (e.g. "\x1b[\x1b[201~201~") cannot
+    // re-form "\x1b[201~".
+    constexpr std::string_view kEndMarker = "\x1b[201~";
     std::string body;
     body.reserve(utf8.size());
+    const auto pushChar = [&](char ch) {
+        body.push_back(ch);
+        if (body.size() >= kEndMarker.size() && std::string_view(body).ends_with(kEndMarker)) {
+            body.resize(body.size() - kEndMarker.size());
+        }
+    };
     for (std::size_t i = 0; i < utf8.size(); ++i) {
         const char c = utf8[i];
         if (c == '\r') {
-            body += '\r';
+            pushChar('\r');
             if (i + 1 < utf8.size() && utf8[i + 1] == '\n') {
                 ++i;
             }
         } else if (c == '\n') {
-            body += '\r';
+            pushChar('\r');
         } else {
-            body += c;
+            pushChar(c);
         }
-    }
-    // A pasted end marker would let the clipboard end the bracket early and run what follows.
-    constexpr std::string_view kEndMarker = "\x1b[201~";
-    for (std::size_t at = body.find(kEndMarker); at != std::string::npos; at = body.find(kEndMarker, at)) {
-        body.erase(at, kEndMarker.size());
     }
     vterm_keyboard_start_paste(m_impl->vt);
     m_impl->output += body;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -171,12 +172,14 @@ struct DebugSession::State : std::enable_shared_from_this<DebugSession::State> {
     std::atomic<bool> silent{false}; // The destructor started: no more callbacks.
 
     mutable Mutex mutex;
+    mutable std::condition_variable clientCallsDone;
+    mutable std::size_t activeClientCalls FROST_GUARDED_BY(mutex) = 0;
     Mutex startMutex; // Serializes launch/configuration admission with stop.
     Mutex deferredMutex;
     unsigned startupDepth FROST_GUARDED_BY(deferredMutex) = 0;
     bool draining FROST_GUARDED_BY(deferredMutex) = false;
     std::deque<std::function<void()>> deferred FROST_GUARDED_BY(deferredMutex);
-    std::unique_ptr<IDebugAdapterClient> client FROST_GUARDED_BY(mutex);
+    std::shared_ptr<IDebugAdapterClient> client FROST_GUARDED_BY(mutex);
     DebugState state FROST_GUARDED_BY(mutex) = DebugState::Starting;
     dap::Capabilities caps FROST_GUARDED_BY(mutex);
     bool configured FROST_GUARDED_BY(mutex) = false;
@@ -293,6 +296,46 @@ struct DebugSession::State : std::enable_shared_from_this<DebugSession::State> {
             drainDeferred();
     }
 
+    // Keeps the debug adapter client alive across an unlocked call while allowing ~DebugSession()
+    // to drain all in-flight calls before joining the client's threads on the destructor's thread.
+    struct ClientLease {
+        const State* state = nullptr;
+        std::shared_ptr<IDebugAdapterClient> ptr;
+        ClientLease() = default;
+        ClientLease(const State* owner, std::shared_ptr<IDebugAdapterClient> p) : state(owner), ptr(std::move(p)) {}
+        ClientLease(ClientLease&& other) noexcept
+            : state(std::exchange(other.state, nullptr)), ptr(std::move(other.ptr)) {}
+        ClientLease& operator=(ClientLease&&) = delete;
+        ClientLease(const ClientLease&) = delete;
+        ClientLease& operator=(const ClientLease&) = delete;
+        ~ClientLease() {
+            if (state != nullptr) {
+                ptr.reset();
+                bool notify = false;
+                {
+                    LockGuard lock(state->mutex);
+                    if (--state->activeClientCalls == 0) {
+                        notify = true;
+                    }
+                }
+                if (notify) {
+                    state->clientCallsDone.notify_all();
+                }
+            }
+        }
+        [[nodiscard]] explicit operator bool() const noexcept { return ptr != nullptr; }
+        [[nodiscard]] IDebugAdapterClient* operator->() const noexcept { return ptr.get(); }
+    };
+
+    [[nodiscard]] ClientLease acquireClient() const {
+        LockGuard lock(mutex);
+        if (!client || silent.load(std::memory_order_acquire)) {
+            return {};
+        }
+        ++activeClientCalls;
+        return ClientLease(this, client);
+    }
+
     // Even an adapter that completes inline cannot invoke session callbacks under startMutex.
     std::int64_t send(std::string command, rpc::Json arguments, IDebugAdapterClient::Completion done) {
         if (readOnly && command == "disconnect")
@@ -316,8 +359,8 @@ struct DebugSession::State : std::enable_shared_from_this<DebugSession::State> {
                     [done = std::move(done), result = std::move(result)]() mutable { done(std::move(result)); });
             }
         };
-        IDebugAdapterClient* const live = adapter.load();
-        if (live == nullptr || silent.load()) {
+        auto live = acquireClient();
+        if (!live) {
             auto failure = fail(ErrorCode::IoError, std::format("{}: the debug session has ended", command));
             auto callback = std::move(safeDone);
             callback(std::move(failure));

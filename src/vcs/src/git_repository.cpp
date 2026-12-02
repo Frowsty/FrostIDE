@@ -433,7 +433,8 @@ Result<std::string> GitRepository::lastCommitMessage(std::stop_token stop) const
     if (!head->succeeded()) {
         return std::string();
     }
-    auto output = git({"log", "-1", "--format=%B"}, RunControl{stop, {}}, kLocalTimeout, true);
+    auto output =
+        git({"log", "-1", "--no-textconv", "--no-ext-diff", "--format=%B"}, RunControl{stop, {}}, kLocalTimeout, true);
     if (!output) {
         return std::unexpected(std::move(output.error()));
     }
@@ -453,8 +454,8 @@ Result<std::vector<std::string>> GitRepository::recentCommitMessages(std::size_t
     if (!head->succeeded() || count == 0) {
         return messages;
     }
-    auto output =
-        git({"log", std::format("-n{}", count), "--format=%B%x00"}, RunControl{stop, {}}, kLocalTimeout, true);
+    auto output = git({"log", std::format("-n{}", count), "--no-textconv", "--no-ext-diff", "--format=%B%x00"},
+                      RunControl{stop, {}}, kLocalTimeout, true);
     if (!output) {
         return std::unexpected(std::move(output.error()));
     }
@@ -912,6 +913,9 @@ Result<void> GitRepository::checkout(std::string_view branch, const RunControl& 
     if (auto trusted = requireTrust("Checkout"); !trusted) {
         return std::unexpected(std::move(trusted.error()));
     }
+    if (branch.empty() || branch.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, std::format("'{}' is not a valid branch name", branch));
+    }
     auto all = branches();
     if (!all) {
         return std::unexpected(std::move(all.error()));
@@ -1104,10 +1108,15 @@ Result<std::vector<GitCommitEntry>> GitRepository::log(std::size_t maxCount, std
     if (maxCount == 0) {
         return std::vector<GitCommitEntry>{};
     }
+    if (!branchFilter.empty() && branchFilter.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, std::format("'{}' is not a valid branch filter", branchFilter));
+    }
     std::vector<std::string> arguments = {
         "log",
         "--topo-order",
         "--decorate=short",
+        "--no-textconv",
+        "--no-ext-diff",
         "-n",
         std::to_string(maxCount),
         "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%d%x1f%s",
@@ -1122,6 +1131,7 @@ Result<std::vector<GitCommitEntry>> GitRepository::log(std::size_t maxCount, std
     } else {
         arguments.emplace_back("--all");
     }
+    arguments.emplace_back("--");
     auto output = git(std::move(arguments), RunControl{std::move(stop), {}}, kLocalTimeout, true);
     if (!output) {
         return std::unexpected(std::move(output.error()));
@@ -1159,11 +1169,12 @@ Result<std::vector<GitCommitEntry>> GitRepository::log(std::size_t maxCount, std
 
 Result<std::vector<GitCommitFileChange>> GitRepository::commitFiles(std::string_view commitHash,
                                                                     std::stop_token stop) const {
-    if (commitHash.empty()) {
-        return fail(ErrorCode::InvalidArgument, "commit hash is empty");
+    if (commitHash.empty() || commitHash.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, "invalid commit hash");
     }
-    auto output = git({"show", "--name-status", "--format=", std::string(commitHash)}, RunControl{std::move(stop), {}},
-                      kLocalTimeout, true);
+    auto output =
+        git({"show", "--no-textconv", "--no-ext-diff", "--name-status", "--format=", std::string(commitHash), "--"},
+            RunControl{std::move(stop), {}}, kLocalTimeout, true);
     if (!output) {
         return std::unexpected(std::move(output.error()));
     }
@@ -1194,8 +1205,8 @@ Result<GitOutput> GitRepository::cherryPick(std::string_view commitHash, const R
     if (auto trusted = requireTrust("Cherry-pick"); !trusted) {
         return std::unexpected(std::move(trusted.error()));
     }
-    if (commitHash.empty()) {
-        return fail(ErrorCode::InvalidArgument, "commit hash is empty");
+    if (commitHash.empty() || commitHash.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, "invalid commit hash");
     }
     auto output = git({"cherry-pick", std::string(commitHash)}, control, kHookTimeout);
     if (output && !output->succeeded()) {
@@ -1208,8 +1219,8 @@ Result<GitOutput> GitRepository::revertCommit(std::string_view commitHash, const
     if (auto trusted = requireTrust("Revert"); !trusted) {
         return std::unexpected(std::move(trusted.error()));
     }
-    if (commitHash.empty()) {
-        return fail(ErrorCode::InvalidArgument, "commit hash is empty");
+    if (commitHash.empty() || commitHash.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, "invalid commit hash");
     }
     auto output = git({"revert", "--no-edit", std::string(commitHash)}, control, kHookTimeout);
     if (output && !output->succeeded()) {
@@ -1223,8 +1234,8 @@ Result<GitOutput> GitRepository::resetBranch(std::string_view commitHash, std::s
     if (auto trusted = requireTrust("Reset"); !trusted) {
         return std::unexpected(std::move(trusted.error()));
     }
-    if (commitHash.empty()) {
-        return fail(ErrorCode::InvalidArgument, "commit hash is empty");
+    if (commitHash.empty() || commitHash.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, "invalid commit hash");
     }
     std::string modeFlag = "--mixed";
     if (mode == "soft" || mode == "--soft") {
@@ -1236,7 +1247,7 @@ Result<GitOutput> GitRepository::resetBranch(std::string_view commitHash, std::s
     } else {
         return fail(ErrorCode::InvalidArgument, std::format("unsupported reset mode '{}'", mode));
     }
-    auto output = git({"reset", std::move(modeFlag), std::string(commitHash)}, control, kHookTimeout);
+    auto output = git({"reset", std::move(modeFlag), std::string(commitHash), "--"}, control, kHookTimeout);
     if (output && !output->succeeded()) {
         return std::unexpected(gitFailure("Reset", *output));
     }
@@ -1250,6 +1261,9 @@ Result<void> GitRepository::createTag(std::string_view tagName, std::string_view
     }
     if (tagName.empty() || tagName.front() == '-') {
         return fail(ErrorCode::InvalidArgument, "invalid tag name");
+    }
+    if (!commitHash.empty() && commitHash.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, "invalid commit hash");
     }
     std::vector<std::string> arguments = {"tag", std::string(tagName)};
     if (!commitHash.empty()) {
@@ -1272,6 +1286,9 @@ Result<void> GitRepository::createBranchAt(std::string_view name, std::string_vi
     }
     if (name.empty() || name.front() == '-') {
         return fail(ErrorCode::InvalidArgument, std::format("'{}' is not a valid branch name", name));
+    }
+    if (!startPoint.empty() && startPoint.front() == '-') {
+        return fail(ErrorCode::InvalidArgument, std::format("'{}' is not a valid start point", startPoint));
     }
     std::vector<std::string> arguments = {"switch", "-c", std::string(name)};
     if (!startPoint.empty()) {
@@ -1353,7 +1370,7 @@ Result<void> GitRepository::renameBranch(std::string_view oldName, std::string_v
     if (auto trusted = requireTrust("Rename branch"); !trusted) {
         return std::unexpected(std::move(trusted.error()));
     }
-    if (oldName.empty() || newName.empty() || newName.front() == '-') {
+    if (oldName.empty() || oldName.front() == '-' || newName.empty() || newName.front() == '-') {
         return fail(ErrorCode::InvalidArgument, "invalid branch name");
     }
     auto output = git({"branch", "-m", std::string(oldName), std::string(newName)}, control, kLocalTimeout);
@@ -1457,6 +1474,10 @@ Result<void> GitRepository::stashDrop(int index, const RunControl& control) cons
 
 Result<std::vector<GitBlameLine>> GitRepository::blame(std::string_view relativeOrAbsolutePath,
                                                        std::stop_token stop) const {
+    // git blame invokes repository clean/process filters on the working tree file; require trust.
+    if (auto trusted = requireTrust("Blame"); !trusted) {
+        return std::unexpected(std::move(trusted.error()));
+    }
     if (relativeOrAbsolutePath.empty()) {
         return fail(ErrorCode::InvalidArgument, "path is empty");
     }
@@ -1464,7 +1485,8 @@ Result<std::vector<GitBlameLine>> GitRepository::blame(std::string_view relative
     if (auto rel = relativeGitPath(m_info.workTree, relativeOrAbsolutePath)) {
         targetPath = std::move(*rel);
     }
-    auto output = git({"blame", "--porcelain", "--", targetPath}, RunControl{std::move(stop), {}}, kLocalTimeout, true);
+    auto output = git({"blame", "--no-textconv", "--no-ext-diff", "--porcelain", "--", targetPath},
+                      RunControl{std::move(stop), {}}, kLocalTimeout, true, true);
     if (!output) {
         return std::unexpected(std::move(output.error()));
     }

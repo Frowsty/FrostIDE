@@ -96,7 +96,8 @@ unsigned ThreadPool::defaultLowLaneCap() noexcept {
 // noexcept: a std::bad_alloc or std::system_error from reserve(), make_unique or a
 // std::thread constructor terminates instead of leaving the constructor.
 ThreadPool::ThreadPool(ThreadPoolOptions options) noexcept
-    : m_clock(options.clock != nullptr ? options.clock : &systemClock()) {
+    : m_clock(options.clock != nullptr ? options.clock : &systemClock()),
+      m_onThreadStart(std::move(options.onThreadStart)) {
     const unsigned workers = options.workerCount != 0 ? options.workerCount : defaultWorkerCount();
     const unsigned requestedCap = options.lowLaneCap != 0 ? options.lowLaneCap : defaultLowLaneCap();
     // At most workers - 1, so with two or more workers one is always free of
@@ -223,6 +224,9 @@ void ThreadPool::workerMain(Worker& worker) {
     t_context.pool = this;
     t_context.worker = &worker;
     nameThisThread("frost-w", worker.index, true);
+    if (m_onThreadStart) {
+        m_onThreadStart();
+    }
     for (;;) {
         if (const std::optional<Found> found = findWork(worker)) {
             runSegment(*found);
@@ -524,6 +528,9 @@ void ThreadPool::collectDueTimers(std::vector<DueTimer>& due, bool all) {
 
 void ThreadPool::timerMain() {
     nameThisThread("frost-timer", 0, false);
+    if (m_onThreadStart) {
+        m_onThreadStart();
+    }
     std::vector<DueTimer> due;
     for (;;) {
         bool stopping = false;

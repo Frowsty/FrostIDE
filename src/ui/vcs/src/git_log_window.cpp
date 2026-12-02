@@ -205,7 +205,10 @@ private:
 };
 
 QString promptTextDialog(QWidget* parent, const QString& title, const QString& labelText, const QString& initial = {}) {
-    QDialog dialog(parent);
+    QDialog dialog;
+    if (parent != nullptr) {
+        QObject::connect(parent, &QObject::destroyed, &dialog, &QDialog::reject);
+    }
     dialog.setWindowTitle(title);
     auto* layout = new QVBoxLayout(&dialog);
     auto* form = new QFormLayout();
@@ -372,13 +375,24 @@ void GitLogToolWindow::refresh() {
     }
     const QString branchFilter = m_branchCombo->currentData().toString();
     const QString searchFilter = m_searchEdit->text().trimmed();
+    const qulonglong generation = property("_frostLogGen").toULongLong() + 1;
+    setProperty("_frostLogGen", generation);
     QPointer<GitLogToolWindow> self(this);
-    m_controller->readLog(300, branchFilter, {}, [self](Result<std::vector<vcs::GitCommitEntry>> result) {
-        if (!self || !result) {
-            return;
-        }
-        self->setCommits(std::move(*result));
-    });
+    m_controller->readLog(
+        300, branchFilter, searchFilter, [self, generation](Result<std::vector<vcs::GitCommitEntry>> result) {
+            if (!self || self->property("_frostLogGen").toULongLong() != generation) {
+                return;
+            }
+            if (!result) {
+                self->m_commits.clear();
+                self->m_commitTree->clear();
+                self->m_filesList->clear();
+                self->m_detailsEdit->setHtml(
+                    tr("<p><b>Could not load Git log:</b> %1</p>").arg(qs(result.error().message()).toHtmlEscaped()));
+                return;
+            }
+            self->setCommits(std::move(*result));
+        });
 }
 
 void GitLogToolWindow::setCommits(std::vector<vcs::GitCommitEntry> commits) {
@@ -476,13 +490,19 @@ void GitLogToolWindow::onCurrentCommitChanged(QTreeWidgetItem* current) {
     }
     QPointer<GitLogToolWindow> self(this);
     m_controller->readCommitFiles(hash, [self, hash](Result<std::vector<vcs::GitCommitFileChange>> files) {
-        if (!self || !files || self->m_commitTree->currentItem() == nullptr) {
+        if (!self || self->m_commitTree->currentItem() == nullptr) {
             return;
         }
         if (self->m_commitTree->currentItem()->data(0, kRoleCommitHash).toString() != hash) {
             return;
         }
         self->m_filesList->clear();
+        if (!files) {
+            auto* errItem = new QListWidgetItem(tr("Failed to load changed files: %1").arg(qs(files.error().message())),
+                                                self->m_filesList);
+            errItem->setFlags(Qt::NoItemFlags);
+            return;
+        }
         for (const vcs::GitCommitFileChange& change : *files) {
             const QString label = QStringLiteral("[%1] %2").arg(qs(change.status), qs(change.path));
             auto* listItem = new QListWidgetItem(label, self->m_filesList);
@@ -501,7 +521,9 @@ void GitLogToolWindow::showCommitContextMenu(const QPoint& pos) {
     if (hash.isEmpty()) {
         return;
     }
-    QMenu menu(this);
+    QPointer<GitLogToolWindow> self(this);
+    QMenu menu;
+    QObject::connect(this, &QObject::destroyed, &menu, &QMenu::close);
     QAction* cherryPickAction = menu.addAction(tr("Cherry-Pick Commit"));
     QAction* revertAction = menu.addAction(tr("Revert Commit"));
     QMenu* resetMenu = menu.addMenu(tr("Reset Current Branch to Here..."));
@@ -515,7 +537,7 @@ void GitLogToolWindow::showCommitContextMenu(const QPoint& pos) {
     QAction* copyHashAction = menu.addAction(tr("Copy Commit Hash"));
 
     QAction* chosen = menu.exec(m_commitTree->viewport()->mapToGlobal(pos));
-    if (chosen == nullptr) {
+    if (chosen == nullptr || !self) {
         return;
     }
     if (chosen == copyHashAction) {
@@ -524,23 +546,23 @@ void GitLogToolWindow::showCommitContextMenu(const QPoint& pos) {
         }
         return;
     }
-    if (m_controller == nullptr) {
+    if (self->m_controller == nullptr) {
         return;
     }
     if (chosen == cherryPickAction) {
-        m_controller->cherryPick(hash);
+        self->m_controller->cherryPick(hash);
     } else if (chosen == revertAction) {
-        m_controller->revertCommit(hash);
+        self->m_controller->revertCommit(hash);
     } else if (chosen == resetSoftAction) {
-        confirmAndResetBranch(hash, QStringLiteral("soft"));
+        self->confirmAndResetBranch(hash, QStringLiteral("soft"));
     } else if (chosen == resetMixedAction) {
-        confirmAndResetBranch(hash, QStringLiteral("mixed"));
+        self->confirmAndResetBranch(hash, QStringLiteral("mixed"));
     } else if (chosen == resetHardAction) {
-        confirmAndResetBranch(hash, QStringLiteral("hard"));
+        self->confirmAndResetBranch(hash, QStringLiteral("hard"));
     } else if (chosen == newBranchAction) {
-        promptNewBranchFrom(hash);
+        self->promptNewBranchFrom(hash);
     } else if (chosen == newTagAction) {
-        promptNewTagAt(hash);
+        self->promptNewTagAt(hash);
     }
 }
 
@@ -548,9 +570,14 @@ void GitLogToolWindow::promptNewBranchFrom(const QString& commitHash) {
     if (m_controller == nullptr) {
         return;
     }
+    QPointer<GitLogToolWindow> self(this);
+    QPointer<GitController> controller(m_controller);
     const QString name = promptTextDialog(this, tr("New Branch"), tr("Branch name:"));
+    if (!self || !controller) {
+        return;
+    }
     if (!name.isEmpty()) {
-        m_controller->createBranchAt(name, commitHash);
+        controller->createBranchAt(name, commitHash);
     }
 }
 
@@ -558,9 +585,14 @@ void GitLogToolWindow::promptNewTagAt(const QString& commitHash) {
     if (m_controller == nullptr) {
         return;
     }
+    QPointer<GitLogToolWindow> self(this);
+    QPointer<GitController> controller(m_controller);
     const QString tag = promptTextDialog(this, tr("New Tag"), tr("Tag name:"));
+    if (!self || !controller) {
+        return;
+    }
     if (!tag.isEmpty()) {
-        m_controller->createTag(tag, commitHash);
+        controller->createTag(tag, commitHash);
     }
 }
 
@@ -568,17 +600,27 @@ void GitLogToolWindow::confirmAndResetBranch(const QString& commitHash, const QS
     if (m_controller == nullptr) {
         return;
     }
+    QPointer<GitLogToolWindow> self(this);
+    QPointer<GitController> controller(m_controller);
     if (mode == QStringLiteral("hard")) {
         const auto answer = QMessageBox::warning(
             this, tr("Hard Reset"),
             tr("Resetting hard to %1 will discard all uncommitted changes in the working tree. Continue?")
                 .arg(commitHash.left(8)),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes) {
+        if (answer != QMessageBox::Yes || !self || !controller) {
+            return;
+        }
+    } else if (mode == QStringLiteral("mixed")) {
+        const auto answer = QMessageBox::question(
+            this, tr("Mixed Reset"),
+            tr("Reset the current branch (mixed) to %1? Staged changes will be unstaged.").arg(commitHash.left(8)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes || !self || !controller) {
             return;
         }
     }
-    m_controller->resetBranch(commitHash, mode);
+    controller->resetBranch(commitHash, mode);
 }
 
 } // namespace frost::ui

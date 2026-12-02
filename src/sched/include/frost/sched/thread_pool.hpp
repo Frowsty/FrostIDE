@@ -44,6 +44,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -64,6 +65,9 @@ struct ThreadPoolOptions {
     const IClock* clock = nullptr;
     // Seeds the per-worker victim-selection generators (only affects steal order).
     std::uint64_t seed = 0x5EED'F00D'CAFE'0001ULL;
+    // Optional callback invoked once at startup on every worker thread and the timer thread
+    // (e.g. to install per-thread signal stacks). Must be thread-safe if non-empty.
+    std::function<void()> onThreadStart = {};
 };
 
 // A point-in-time snapshot for tests and diagnostics; every field may be stale on return.
@@ -175,6 +179,7 @@ private:
     void collectDueTimers(std::vector<DueTimer>& due, bool all) FROST_REQUIRES(m_timerMutex);
 
     const IClock* m_clock;
+    std::function<void()> m_onThreadStart;
     unsigned m_lowCap = 1;
     std::vector<std::unique_ptr<Worker>> m_workers;
 

@@ -252,4 +252,21 @@ TEST(VtScreen, FocusReportsWhenEnabled) {
     EXPECT_EQ(screen.takeOutput(), "\x1b[I\x1b[O");
 }
 
+TEST(VtScreen, BracketedPasteSanitizerStripsNestedEndMarkers) {
+    VtScreen screen(PtySize{20, 5}, 100);
+    screen.feed("\x1b[?2004h");
+    screen.paste("safe\x1b[\x1b[201~201~tail");
+    const std::string output = screen.takeOutput();
+    EXPECT_EQ(output, "\x1b[200~safetail\x1b[201~");
+}
+
+TEST(VtScreen, TitleBufferIsCappedAtFourKiB) {
+    VtScreen screen(PtySize{20, 5}, 100);
+    std::string hugeTitle = "\x1b]0;";
+    hugeTitle.append(8192, 'A');
+    hugeTitle += '\x07';
+    screen.feed(hugeTitle);
+    EXPECT_EQ(screen.title().size(), 4096U);
+}
+
 } // namespace

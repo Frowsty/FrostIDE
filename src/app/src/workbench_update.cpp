@@ -653,8 +653,10 @@ void Workbench::applyVerifiedUpdate() {
                     if ((*outcome)->applied) {
                         m_exitConfirmed = true; // The restart is the user's own choice in this dialog.
                         // A vetoed close (the unsaved-changes prompt) leaves later closes to general.confirmExit.
-                        if (m_window && !m_window->close())
+                        if (m_window && !m_window->close()) {
                             m_exitConfirmed = false;
+                            return;
+                        }
                         QCoreApplication::quit();
                     } else if (activeWin) {
                         QMessageBox::warning(activeWin, Workbench::tr("Update Installed"),
@@ -718,18 +720,25 @@ void Workbench::applyVerifiedUpdate() {
             QMessageBox::warning(parentWin, tr("Update Installation Failed"), qs(verified.error().message()));
             return;
         }
+        auto powershell = windowsPowerShell();
+        if (!powershell) {
+            QMessageBox::warning(parentWin, tr("Update Installation Failed"), qs(powershell.error().message()));
+            return;
+        }
+        auto parentIdentity = update::currentParentIdentity();
+        if (!parentIdentity) {
+            QMessageBox::warning(parentWin, tr("Update Installation Failed"), qs(parentIdentity.error().message()));
+            return;
+        }
         const QString scriptPath = QDir::toNativeSeparators(updatesDir + QStringLiteral("/apply-update.ps1"));
         const QString backupDir = QDir::toNativeSeparators(updatesDir + QStringLiteral("/rollback-inplace"));
         const QString appDir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
         const QString appExe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-        const qint64 pid = QCoreApplication::applicationPid();
+        const QString expectedSha256 =
+            QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(m_verifiedRelease->release.digest.data()),
+                                           static_cast<qsizetype>(m_verifiedRelease->release.digest.size()))
+                                    .toHex());
 
-        QFile scriptFile(scriptPath);
-        if (!scriptFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-            QMessageBox::warning(parentWin, tr("Update Installation Failed"),
-                                 tr("Could not write updater script to %1.").arg(scriptPath));
-            return;
-        }
         QString psStagedZip = stagedZip;
         psStagedZip.replace(QLatin1Char('\''), QStringLiteral("''"));
         QString psAppDir = appDir;
@@ -741,53 +750,101 @@ void Workbench::applyVerifiedUpdate() {
 
         const QString scriptContent =
             QStringLiteral(
-                "$ErrorActionPreference = 'SilentlyContinue'\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                "$stagedZip = '%2'\n"
+                "$expectedSha256 = '%6'\n"
                 "$appDir = '%3'\n"
+                "$appDirPrefix = $appDir.TrimEnd('\\', '/') + '\\'\n"
+                "$appExe = '%4'\n"
                 "$backupDir = '%5'\n"
-                "Wait-Process -Id %1 -Timeout 30\n"
+                "$parentPid = [int]%1\n"
+                "$parentStartFt = [int64]%7\n"
+                "$parent = Get-Process -Id $parentPid -ErrorAction SilentlyContinue\n"
+                "if ($null -ne $parent) {\n"
+                "    $actualStartFt = $null\n"
+                "    try { $actualStartFt = $parent.StartTime.ToFileTimeUtc() } catch { $actualStartFt = $null }\n"
+                "    if ($null -ne $actualStartFt -and $actualStartFt -eq $parentStartFt) {\n"
+                "        if (-not $parent.WaitForExit(30000)) {\n"
+                "            throw 'Timed out waiting for FrostIDE parent process to exit'\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
                 "Get-Process crashpad_handler, CSharpLanguageServer, frost_held_read -ErrorAction SilentlyContinue | "
                 "Where-Object {\n"
-                "    $_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase)\n"
+                "    $_.Path -and $_.Path.StartsWith($appDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)\n"
                 "} | Stop-Process -Force -ErrorAction SilentlyContinue\n"
                 "Start-Sleep -Milliseconds 600\n"
-                "if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force }\n"
-                "New-Item -ItemType Directory -Path $backupDir -Force | Out-Null\n"
-                "Get-ChildItem -LiteralPath $appDir -Force | ForEach-Object {\n"
-                "    Copy-Item -LiteralPath $_.FullName -Destination $backupDir -Recurse -Force\n"
-                "}\n"
                 "$tmp = Join-Path $env:TEMP ('frost-update-' + [guid]::NewGuid().ToString('N'))\n"
                 "New-Item -ItemType Directory -Path $tmp -Force | Out-Null\n"
-                "Expand-Archive -LiteralPath '%2' -DestinationPath $tmp -Force\n"
-                "$src = $tmp\n"
+                "$verifiedZip = Join-Path $tmp 'verified-update.zip'\n"
+                "Copy-Item -LiteralPath $stagedZip -Destination $verifiedZip -Force\n"
+                "$actualSha256 = (Get-FileHash -LiteralPath $verifiedZip -Algorithm SHA256).Hash\n"
+                "if (-not $actualSha256 -or -not $actualSha256.Equals($expectedSha256, "
+                "[System.StringComparison]::OrdinalIgnoreCase)) {\n"
+                "    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue\n"
+                "    throw 'Staged update archive failed SHA-256 verification'\n"
+                "}\n"
+                "$extractDir = Join-Path $tmp 'extracted'\n"
+                "New-Item -ItemType Directory -Path $extractDir -Force | Out-Null\n"
+                "Expand-Archive -LiteralPath $verifiedZip -DestinationPath $extractDir -Force\n"
+                "$src = $extractDir\n"
                 "if (-not (Test-Path -LiteralPath (Join-Path $src 'frost.exe'))) {\n"
-                "    $sub = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1\n"
+                "    $sub = Get-ChildItem -LiteralPath $extractDir -Directory | Select-Object -First 1\n"
                 "    if ($sub -and (Test-Path -LiteralPath (Join-Path $sub.FullName 'frost.exe'))) { $src = "
                 "$sub.FullName }\n"
                 "}\n"
-                "Get-ChildItem -LiteralPath $src -Force | ForEach-Object {\n"
-                "    Copy-Item -LiteralPath $_.FullName -Destination $appDir -Recurse -Force\n"
+                "if (-not (Test-Path -LiteralPath (Join-Path $src 'frost.exe'))) {\n"
+                "    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue\n"
+                "    throw 'Extracted update archive does not contain frost.exe'\n"
                 "}\n"
-                "Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue\n"
-                "$env:QT_QPA_PLATFORM = 'offscreen'\n"
-                "$check = Start-Process -FilePath '%4' -ArgumentList '--selftest' -WorkingDirectory $appDir -Wait "
-                "-PassThru -WindowStyle Hidden\n"
-                "Remove-Item Env:\\QT_QPA_PLATFORM -ErrorAction SilentlyContinue\n"
-                "if ($null -eq $check -or $check.ExitCode -ne 0) {\n"
-                "    Get-ChildItem -LiteralPath $appDir -Force | Remove-Item -Recurse -Force -ErrorAction "
-                "SilentlyContinue\n"
-                "    Get-ChildItem -LiteralPath $backupDir -Force | ForEach-Object {\n"
+                "$backupComplete = $false\n"
+                "try {\n"
+                "    if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force }\n"
+                "    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null\n"
+                "    Get-ChildItem -LiteralPath $appDir -Force | ForEach-Object {\n"
+                "        Copy-Item -LiteralPath $_.FullName -Destination $backupDir -Recurse -Force\n"
+                "    }\n"
+                "    if (-not (Test-Path -LiteralPath (Join-Path $backupDir 'frost.exe'))) {\n"
+                "        throw 'Backup verification failed: frost.exe missing in backup directory'\n"
+                "    }\n"
+                "    $backupComplete = $true\n"
+                "} catch {\n"
+                "    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue\n"
+                "    throw\n"
+                "}\n"
+                "try {\n"
+                "    Get-ChildItem -LiteralPath $src -Force | ForEach-Object {\n"
                 "        Copy-Item -LiteralPath $_.FullName -Destination $appDir -Recurse -Force\n"
                 "    }\n"
+                "    $env:QT_QPA_PLATFORM = 'offscreen'\n"
+                "    $check = Start-Process -FilePath $appExe -ArgumentList '--selftest' -WorkingDirectory $appDir "
+                "-Wait "
+                "-PassThru -WindowStyle Hidden\n"
+                "    Remove-Item Env:\\QT_QPA_PLATFORM -ErrorAction SilentlyContinue\n"
+                "    if ($null -eq $check -or $check.ExitCode -ne 0) {\n"
+                "        throw 'Updated FrostIDE selftest failed'\n"
+                "    }\n"
+                "} catch {\n"
+                "    Remove-Item Env:\\QT_QPA_PLATFORM -ErrorAction SilentlyContinue\n"
+                "    if ($backupComplete -and (Test-Path -LiteralPath (Join-Path $backupDir 'frost.exe'))) {\n"
+                "        Get-ChildItem -LiteralPath $appDir -Force -ErrorAction SilentlyContinue | Remove-Item "
+                "-Recurse "
+                "-Force -ErrorAction SilentlyContinue\n"
+                "        Get-ChildItem -LiteralPath $backupDir -Force | ForEach-Object {\n"
+                "            Copy-Item -LiteralPath $_.FullName -Destination $appDir -Recurse -Force\n"
+                "        }\n"
+                "    }\n"
+                "} finally {\n"
+                "    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue\n"
                 "}\n"
-                "Start-Process -FilePath '%4' -WorkingDirectory $appDir\n")
-                .arg(pid)
-                .arg(psStagedZip, psAppDir, psAppExe, psBackupDir);
-        scriptFile.write(scriptContent.toUtf8());
-        scriptFile.close();
-
-        auto powershell = windowsPowerShell();
-        if (!powershell) {
-            QMessageBox::warning(parentWin, tr("Update Installation Failed"), qs(powershell.error().message()));
+                "Start-Process -FilePath $appExe -WorkingDirectory $appDir\n")
+                .arg(QString::number(parentIdentity->pid), psStagedZip, psAppDir, psAppExe, psBackupDir, expectedSha256,
+                     QString::number(parentIdentity->creationTime));
+        const std::string utf8BomScript = std::string("\xEF\xBB\xBF") + scriptContent.toUtf8().toStdString();
+        if (auto written = m_services.fs.writeFileAtomic(scriptPath.toStdString(), utf8BomScript); !written) {
+            QMessageBox::warning(
+                parentWin, tr("Update Installation Failed"),
+                tr("Could not write updater script to %1: %2").arg(scriptPath, qs(written.error().message())));
             return;
         }
         // The script waits for this process to exit, so it must not be contained (launchDetached).
@@ -798,8 +855,10 @@ void Workbench::applyVerifiedUpdate() {
             started) {
             m_exitConfirmed = true; // The restart is the user's own choice in this dialog.
             // A vetoed close (the unsaved-changes prompt) leaves later closes to general.confirmExit.
-            if (m_window && !m_window->close())
+            if (m_window && !m_window->close()) {
                 m_exitConfirmed = false;
+                return;
+            }
             QCoreApplication::quit();
         } else {
             QMessageBox::warning(parentWin, tr("Update Installation Failed"),

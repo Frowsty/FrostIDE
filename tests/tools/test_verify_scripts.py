@@ -409,10 +409,10 @@ class VerifyShTest(TempDirTestCase):
                   'echo "status $status"\nexit "$status"\n')
         cases = [
             (["src/io/src/process_posix.cpp"],
-             r"run_config [tsan-quick] [linux-clang-tsan] [linux-clang-tsan] [-LE] [^stress$] [-L] [^mod\.(io|text)$]"),
+             r"run_config [tsan-quick] [linux-clang-tsan] [linux-clang-tsan] [-LE] [^(stress|corpus)$] [-L] [^mod\.(io|text)$]"),
             (["docs/progress.md", "src/app/src/main.cpp"], "summary [tsan-quick not-needed]"),
             (["tests/support/test_env.hpp"],
-             r"run_config [tsan-quick] [linux-clang-tsan] [linux-clang-tsan] [-LE] [^stress$] [-L] "
+             r"run_config [tsan-quick] [linux-clang-tsan] [linux-clang-tsan] [-LE] [^(stress|corpus)$] [-L] "
              r"[^mod\.(io|rpc|sched|text)$]"),
         ]
         for paths, expected in cases:
@@ -546,12 +546,13 @@ exit "$status"
     def test_full_keeps_all_sanitizer_legs_when_targeted_tsan_is_disabled(self):
         text = (TOOLS / "verify.sh").read_text(encoding="utf-8")
         # Execute the production Full dispatch block with a recorder in place of build/test processes.
-        blocks = re.findall(r"(?ms)^if \[\[ \$FULL -eq 1 \]\]; then\n    run_config asan .*?^fi\n", text)
+        blocks = re.findall(r"(?ms)^if \[\[ \$FULL -eq 1 \]\]; then\n    run_config release .*?^fi\n", text)
         self.assertEqual(len(blocks), 1)
         stub = ('run_config() { printf "run_config"; printf " [%s]" "$@"; echo; }\n'
                 'run_tsan_quick() { echo "unexpected targeted TSan leg"; }\n')
         script = stub + _bash_function("parse_args") + 'parse_args "$@"\n' + blocks[0]
         expected = [
+            "run_config [release] [linux-clang] [linux-clang-release] [-LE] [^corpus$]",
             "run_config [asan] [linux-clang-asan] [linux-clang-asan] [-LE] [^corpus$]",
             "run_config [tsan] [linux-clang-tsan] [linux-clang-tsan] [-LE] [^corpus$]",
             "run_config [fuzz] [linux-clang-fuzz] [linux-clang-fuzz] [-L] [^fuzz$]",
@@ -561,6 +562,7 @@ exit "$status"
                 result = self._bash(script, *options)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), expected)
+        self.assertIn("for symbolize_config in Debug Release; do", text)
 
     def test_ctest_label_filters_are_anchored(self):
         text = (TOOLS / "verify.sh").read_text(encoding="utf-8")

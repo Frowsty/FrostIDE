@@ -10,6 +10,7 @@
 #include <frost/update/verification.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -618,6 +619,170 @@ TEST_F(SafeUpdaterTest, MissingExecutableInStagedDirectoryRollsBackAndStartsPrev
     const auto restoredBytes = m_fs.readFile(installedExe);
     ASSERT_TRUE(restoredBytes.has_value());
     EXPECT_EQ(*restoredBytes, v1Image);
+}
+
+// Builds a minimal single-entry stored ZIP archive with caller-controlled local/central names
+// and external attributes so ZipSlip, symlink, and header-differential rejection can be tested
+// without invoking external zip tools.
+std::string makeMinimalZip(std::string_view localName, std::string_view centralName, std::uint16_t versionMadeBy,
+                           std::uint32_t externalAttr, std::string_view body = "x") {
+    std::string out;
+    const auto put16 = [&](std::uint16_t v) {
+        out.push_back(static_cast<char>(v & 0xFFU));
+        out.push_back(static_cast<char>((v >> 8) & 0xFFU));
+    };
+    const auto put32 = [&](std::uint32_t v) {
+        out.push_back(static_cast<char>(v & 0xFFU));
+        out.push_back(static_cast<char>((v >> 8) & 0xFFU));
+        out.push_back(static_cast<char>((v >> 16) & 0xFFU));
+        out.push_back(static_cast<char>((v >> 24) & 0xFFU));
+    };
+
+    // Local file header (30 bytes + localName + body).
+    const std::uint32_t lfhOffset = 0;
+    put32(0x04034b50U);
+    put16(20);
+    put16(0);
+    put16(0); // stored
+    put16(0);
+    put16(0);
+    put32(0); // CRC (unused by pre-validator)
+    put32(static_cast<std::uint32_t>(body.size()));
+    put32(static_cast<std::uint32_t>(body.size()));
+    put16(static_cast<std::uint16_t>(localName.size()));
+    put16(0);
+    out.append(localName);
+    out.append(body);
+
+    // Central directory file header (46 bytes + centralName).
+    const auto cdOffset = static_cast<std::uint32_t>(out.size());
+    put32(0x02014b50U);
+    put16(versionMadeBy);
+    put16(20);
+    put16(0);
+    put16(0);
+    put16(0);
+    put16(0);
+    put32(0);
+    put32(static_cast<std::uint32_t>(body.size()));
+    put32(static_cast<std::uint32_t>(body.size()));
+    put16(static_cast<std::uint16_t>(centralName.size()));
+    put16(0);
+    put16(0);
+    put16(0);
+    put16(0);
+    put32(externalAttr);
+    put32(lfhOffset);
+    out.append(centralName);
+    const auto cdSize = static_cast<std::uint32_t>(out.size()) - cdOffset;
+
+    // End of central directory record (22 bytes).
+    put32(0x06054b50U);
+    put16(0);
+    put16(0);
+    put16(1);
+    put16(1);
+    put32(cdSize);
+    put32(cdOffset);
+    put16(0);
+    return out;
+}
+
+TEST_F(SafeUpdaterTest, RejectsMaliciousZipEntriesBeforeInvokingExtractor) {
+    class CountingLauncher final : public io::IProcessLauncher {
+    public:
+        Result<std::unique_ptr<io::IProcess>> launch(const io::ProcessSpec&) override {
+            ++launches;
+            return fail(ErrorCode::Internal, "extractor should never be invoked for invalid ZIP");
+        }
+        Result<std::unique_ptr<io::IAsyncProcess>> launchAsync(const io::ProcessSpec&,
+                                                               const io::AsyncContext&) override {
+            ++launches;
+            return fail(ErrorCode::Internal, "extractor should never be invoked for invalid ZIP");
+        }
+        int launches = 0;
+    };
+
+    const std::string installDir = *io::fromStdPath(m_root / "install");
+    const std::string backupDir = *io::fromStdPath(m_root / "backup");
+    const std::string zipPath = *io::fromStdPath(m_root / "malicious.zip");
+    ASSERT_TRUE(m_fs.createDirectories(installDir).has_value());
+
+    struct Case {
+        const char* label;
+        std::string zipBytes;
+    };
+    const std::vector<Case> cases = {
+        {"zipslip-parent", makeMinimalZip("../evil.txt", "../evil.txt", 0x0314U, 0x81A40000U)},
+        {"zipslip-nested", makeMinimalZip("a/../../evil.txt", "a/../../evil.txt", 0x0314U, 0x81A40000U)},
+        {"absolute-posix", makeMinimalZip("/etc/evil.txt", "/etc/evil.txt", 0x0314U, 0x81A40000U)},
+        {"absolute-drive", makeMinimalZip("C:/evil.exe", "C:/evil.exe", 0x0014U, 0x00000020U)},
+        {"unix-symlink", makeMinimalZip("link.txt", "link.txt", 0x0314U, 0xA1FF0000U)},
+        {"win-reparse-point", makeMinimalZip("reparse.txt", "reparse.txt", 0x0A14U, 0x00000400U)},
+        {"lfh-cdfh-mismatch", makeMinimalZip("innocent.txt", "frost.exe", 0x0314U, 0x81A40000U)},
+    };
+
+    for (const auto& testCase : cases) {
+        SCOPED_TRACE(testCase.label);
+        writeFileWithParents(zipPath, testCase.zipBytes);
+        CountingLauncher launcher;
+        SafeUpdateSpec spec;
+        spec.installDir = installDir;
+        spec.backupDir = backupDir;
+        spec.payloadPath = zipPath;
+        spec.expectedRelease = makeReleaseForBytes(testCase.zipBytes, "2.0.0", 200);
+        spec.executableRelativePath = std::string(kDefaultExecutableName);
+
+        const auto outcome = SafeUpdater(m_fs, launcher).applyUpdate(spec);
+        ASSERT_FALSE(outcome.has_value());
+        EXPECT_EQ(outcome.error().code(), ErrorCode::Corrupt) << outcome.error().describe();
+        EXPECT_EQ(launcher.launches, 0);
+        EXPECT_FALSE(m_fs.exists(backupDir + ".stage.verified.zip").value_or(true));
+    }
+}
+
+TEST_F(SafeUpdaterTest, SnapshotsVerifiedZipOutsideStageDirBeforeExtractionAndCleansUp) {
+    class RecordingExtractor final : public io::IProcessLauncher {
+    public:
+        Result<std::unique_ptr<io::IProcess>> launch(const io::ProcessSpec& spec) override {
+            capturedSpecs.push_back(spec);
+            return fail(ErrorCode::IoError, "stop after verifying snapshot path");
+        }
+        Result<std::unique_ptr<io::IAsyncProcess>> launchAsync(const io::ProcessSpec&,
+                                                               const io::AsyncContext&) override {
+            return fail(ErrorCode::Unsupported, "unused");
+        }
+        std::vector<io::ProcessSpec> capturedSpecs;
+    };
+
+    const std::string installDir = *io::fromStdPath(m_root / "install");
+    const std::string backupDir = *io::fromStdPath(m_root / "backup");
+    const std::string zipPath = *io::fromStdPath(m_root / "valid.zip");
+    ASSERT_TRUE(m_fs.createDirectories(installDir).has_value());
+
+    const std::string validZip = makeMinimalZip("frost.exe", "frost.exe", 0x0314U, 0x81ED0000U, "payload");
+    writeFileWithParents(zipPath, validZip);
+
+    RecordingExtractor extractor;
+    SafeUpdateSpec spec;
+    spec.installDir = installDir;
+    spec.backupDir = backupDir;
+    spec.payloadPath = zipPath;
+    spec.expectedRelease = makeReleaseForBytes(validZip, "2.0.0", 200);
+    spec.executableRelativePath = std::string(kDefaultExecutableName);
+
+    const auto outcome = SafeUpdater(m_fs, extractor).applyUpdate(spec);
+    ASSERT_FALSE(outcome.has_value());
+    ASSERT_EQ(extractor.capturedSpecs.size(), 1U);
+    const std::string expectedSnapshot = backupDir + ".stage.verified.zip";
+    const auto& args = extractor.capturedSpecs[0].arguments;
+    const bool referencesSnapshot = std::ranges::any_of(
+        args, [&](const std::string& arg) { return arg.find(expectedSnapshot) != std::string::npos; });
+    const bool referencesOriginal =
+        std::ranges::any_of(args, [&](const std::string& arg) { return arg.find(zipPath) != std::string::npos; });
+    EXPECT_TRUE(referencesSnapshot);
+    EXPECT_FALSE(referencesOriginal);
+    EXPECT_FALSE(m_fs.exists(expectedSnapshot).value_or(true));
 }
 
 } // namespace

@@ -2,6 +2,8 @@
 // CPP-8/13 preserves distinct full compile-command identities and captures actual frontend inputs.
 #include "semantic_command.hpp"
 
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/StringSaver.h"
 #include "semantic_driver.hpp"
 
 namespace frost::clang_engine {
@@ -105,15 +107,134 @@ private:
         std::string digest;
     };
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> m_disk;
-    std::map<std::string, Listing> m_listings;
+    std::map<std::string, Listing, semantic::PathLess> m_listings;
     std::size_t m_count = 0;
     std::size_t m_bytes = 0;
 };
 
-bool inside(llvm::StringRef path, llvm::StringRef root) {
-    return path == root ||
-           (path.starts_with(root) && path.size() > root.size() &&
-            (llvm::sys::path::is_separator(root.back()) || llvm::sys::path::is_separator(path[root.size()])));
+bool inside(llvm::StringRef path, llvm::StringRef root) { return semantic::pathInside(path, root); }
+
+std::string canonicalOrNormalized(llvm::StringRef path) {
+    llvm::SmallString<256> resolved;
+    if (!llvm::sys::fs::real_path(path, resolved))
+        return semantic::absolute(resolved, "");
+    return semantic::absolute(path, "");
+}
+
+bool decodeResponseBytes(llvm::StringRef raw, std::string& decoded) {
+    if (raw.starts_with("\xFF\xFE")) {
+        if (raw.size() % 2 != 0)
+            return false;
+        if (!llvm::convertUTF16ToUTF8String(llvm::ArrayRef<char>(raw.data(), raw.size()), decoded))
+            return false;
+    } else {
+        raw.consume_front("\xEF\xBB\xBF");
+        decoded.assign(raw.data(), raw.size());
+    }
+    return decoded.find('\0') == std::string::npos;
+}
+
+bool expandResponseFiles(const std::vector<std::string>& inputArgs, llvm::StringRef baseDir,
+                         llvm::StringRef projectRoot, bool clMode, std::vector<std::string>& expanded,
+                         std::string& error) {
+    constexpr unsigned kMaxDepth = 4;
+    constexpr std::size_t kMaxExpandedArgs = 4096;
+    constexpr std::size_t kMaxTotalBytes = 1024 * 1024;
+    constexpr std::uint64_t kMaxSingleRspBytes = 512 * 1024;
+
+    const std::string realRoot = canonicalOrNormalized(projectRoot);
+    const std::string realBuildDir = canonicalOrNormalized(baseDir);
+    std::size_t totalBytes = 0;
+
+    auto expand = [&](auto& self, const std::vector<std::string>& args, llvm::StringRef currentDir,
+                      unsigned depth) -> bool {
+        for (const auto& token : args) {
+            const llvm::StringRef arg(token);
+            if (!arg.starts_with("@")) {
+                if (expanded.size() >= kMaxExpandedArgs ||
+                    !semantic::addWithin(totalBytes, arg.size(), kMaxTotalBytes)) {
+                    error = "Expanded command exceeds semantic argument budget";
+                    return false;
+                }
+                expanded.push_back(token);
+                continue;
+            }
+            if (depth >= kMaxDepth) {
+                error = "Nested response file depth exceeds semantic limit";
+                return false;
+            }
+            const llvm::StringRef rspRef = arg.drop_front(1);
+            if (rspRef.empty() || rspRef.contains('\0')) {
+                error = "Response file argument is empty or invalid";
+                return false;
+            }
+            const std::string logicalPath = semantic::absolute(rspRef, currentDir);
+            if (!inside(logicalPath, projectRoot) && !inside(logicalPath, baseDir)) {
+                error = "Response file escapes project and build directories";
+                return false;
+            }
+            llvm::sys::fs::file_status st;
+            if (llvm::sys::fs::status(logicalPath, st) || st.type() != llvm::sys::fs::file_type::regular_file) {
+                error = "Response file is missing or not a regular file";
+                return false;
+            }
+            if (st.getSize() > kMaxSingleRspBytes) {
+                error = "Response file exceeds 512 KiB semantic limit";
+                return false;
+            }
+            llvm::SmallString<256> realRsp;
+            if (llvm::sys::fs::real_path(logicalPath, realRsp)) {
+                error = "Response file real path could not be resolved";
+                return false;
+            }
+            const std::string normalizedReal = semantic::absolute(realRsp, "");
+            if (!inside(normalizedReal, realRoot) && !inside(normalizedReal, realBuildDir)) {
+                error = "Response file symlink escapes project and build directories";
+                return false;
+            }
+            auto buffer = llvm::MemoryBuffer::getFile(normalizedReal, static_cast<std::int64_t>(st.getSize()), false);
+            if (!buffer) {
+                error = "Response file could not be read";
+                return false;
+            }
+            if ((*buffer)->getBufferSize() > kMaxSingleRspBytes) {
+                error = "Response file exceeds 512 KiB semantic limit";
+                return false;
+            }
+            std::string decoded;
+            if (!decodeResponseBytes((*buffer)->getBuffer(), decoded)) {
+                error = "Response file contains invalid encoding or NUL bytes";
+                return false;
+            }
+            llvm::BumpPtrAllocator alloc;
+            llvm::StringSaver saver(alloc);
+            llvm::SmallVector<const char*, 64> parsed;
+            if (clMode)
+                llvm::cl::TokenizeWindowsCommandLine(decoded, saver, parsed);
+            else
+                llvm::cl::TokenizeGNUCommandLine(decoded, saver, parsed);
+            std::vector<std::string> nested;
+            nested.reserve(parsed.size());
+            for (const char* item : parsed) {
+                if (item != nullptr)
+                    nested.emplace_back(item);
+            }
+            const llvm::StringRef nextDir = llvm::sys::path::parent_path(logicalPath);
+            if (!self(self, nested, nextDir.empty() ? currentDir : nextDir, depth + 1))
+                return false;
+        }
+        return true;
+    };
+
+    return expand(expand, inputArgs, baseDir, 0);
+}
+
+std::string stripPchExtension(llvm::StringRef path) {
+    if (path.ends_with_insensitive(".pch"))
+        return path.drop_back(4).str();
+    if (path.ends_with_insensitive(".gch"))
+        return path.drop_back(4).str();
+    return path.str();
 }
 } // namespace
 std::optional<SemanticCommand> semanticCommand(const llvm::json::Object& request, llvm::StringRef resource,
@@ -193,15 +314,13 @@ std::optional<SemanticCommand> semanticCommand(const llvm::json::Object& request
                                                    {"configuration", result.configuration}});
     stream.flush();
     result.identity = sha256(identity);
-    const std::string driver = llvm::sys::path::filename(command.CommandLine.front()).lower();
-    const bool clDriver = driver == "cl.exe" || driver == "cl" || driver == "clang-cl.exe" || driver == "clang-cl";
-    const bool c =
-        driver == "clang" || driver == "clang.exe" || driver == "gcc" || driver == "gcc.exe" || driver == "cc";
-    if (!clDriver && !c && driver != "clang++" && driver != "clang++.exe" && driver != "g++" && driver != "g++.exe" &&
-        driver != "c++") {
+    const auto driverKind = semantic::classifyCompilerDriver(command.CommandLine.front(), command.Filename);
+    if (driverKind == semantic::CompilerDriverKind::Unsupported) {
         error = "Compiler wrapper is unsupported; supply its expanded compile command";
         return {};
     }
+    const bool clDriver = driverKind == semantic::CompilerDriverKind::Cl;
+    const bool c = driverKind == semantic::CompilerDriverKind::C;
     llvm::SmallString<256> pinned(resource);
     for (unsigned index = 0; index < 3; ++index)
         llvm::sys::path::remove_filename(pinned);
@@ -212,24 +331,89 @@ std::optional<SemanticCommand> semanticCommand(const llvm::json::Object& request
     bool clMode;
     if (!semantic::clangClMode(pinned, command.CommandLine, clMode, error))
         return {};
+    std::vector<std::string> rawArgs(command.CommandLine.begin() + 1, command.CommandLine.end());
+    // Expand bounded @response files confined to result.root or command.Directory.
+    // command.Directory is trusted as the compilation database's build directory
+    // (the same trust boundary as -include <abs path> / -I <abs path>); paths or
+    // symlinks escaping both roots are rejected.
+    std::vector<std::string> expandedArgs;
+    if (!expandResponseFiles(rawArgs, command.Directory, result.root, clMode, expandedArgs, error))
+        return {};
     std::vector<std::string> arguments{pinned.str().str()};
-    for (std::size_t index = 1; index < command.CommandLine.size(); ++index) {
-        const llvm::StringRef argument(command.CommandLine[index]);
+    for (std::size_t index = 0; index < expandedArgs.size(); ++index) {
+        const llvm::StringRef argument(expandedArgs[index]);
         if (clMode) {
             const auto normalized = semantic::normalizeMsvcReplayArgument(argument, arguments, error);
             if (normalized == semantic::MsvcReplayArgument::Unsupported)
                 return {};
             if (normalized == semantic::MsvcReplayArgument::Handled)
                 continue;
+            if (argument.starts_with("/Yu") || argument.starts_with("/Yc") || argument.starts_with("-Yu") ||
+                argument.starts_with("-Yc")) {
+                // Both cl and clang-cl spell /Yu[filename] and /Yc[filename] joined-only;
+                // a bare /Yu or /Yc (for #pragma hdrstop) must not swallow the following source file.
+                const llvm::StringRef header = argument.drop_front(3);
+                if (!header.empty() && header[0] != '/' && header[0] != '-') {
+                    arguments.push_back("/FI" + header.str());
+                }
+                continue;
+            }
+            if (argument.starts_with("/Fp") || argument.starts_with("-Fp")) {
+                if (argument.size() == 3 && index + 1 < expandedArgs.size())
+                    ++index;
+                continue;
+            }
+            if (argument == "/sourceDependencies" || argument == "-sourceDependencies" ||
+                argument == "/sourceDependencies:directives" || argument == "-sourceDependencies:directives") {
+                if (index + 1 < expandedArgs.size())
+                    ++index;
+                continue;
+            }
+            if (argument.starts_with("/sourceDependencies") || argument.starts_with("-sourceDependencies")) {
+                continue;
+            }
+            if (argument == "/ifcOutput" || argument == "-ifcOutput") {
+                if (index + 1 < expandedArgs.size())
+                    ++index;
+                continue;
+            }
+            if (argument.starts_with("/ifcOutput") || argument.starts_with("-ifcOutput")) {
+                continue;
+            }
+        } else {
+            if (argument == "-include-pch") {
+                if (index + 1 >= expandedArgs.size()) {
+                    error = "Missing operand after -include-pch";
+                    return {};
+                }
+                const std::string header = stripPchExtension(expandedArgs[++index]);
+                if (!header.empty()) {
+                    const bool duplicate = arguments.size() >= 2 && arguments[arguments.size() - 2] == "-include" &&
+                                           semantic::pathEquals(arguments.back(), header);
+                    if (!duplicate) {
+                        arguments.emplace_back("-include");
+                        arguments.push_back(header);
+                    }
+                }
+                continue;
+            }
+            if (argument.starts_with("-include-pch=") || argument.starts_with("--include-pch=")) {
+                const auto eq = argument.find('=');
+                const std::string header = stripPchExtension(argument.drop_front(eq + 1));
+                if (!header.empty()) {
+                    arguments.emplace_back("-include");
+                    arguments.push_back(header);
+                }
+                continue;
+            }
         }
         if (argument.starts_with("@") || argument == "-Xclang" || argument.starts_with("-Xclang=") ||
             argument.starts_with("-fplugin") || argument.starts_with("-fmodule") || argument.starts_with("/clang:") ||
             argument.starts_with("-save-temps") || argument.starts_with("-ftime-trace") ||
-            argument.starts_with("-fprofile") || argument.starts_with("-MJ") || argument == "-include-pch" ||
+            argument.starts_with("-fprofile") || argument.starts_with("-MJ") ||
             argument.starts_with("--serialize-diagnostics") || argument.starts_with("-serialize-diagnostics") ||
             argument.starts_with("-fdiagnostics-serialization-file") || argument.starts_with("--output") ||
-            (clMode && (argument.starts_with("/sourceDependencies") || argument.starts_with("/Fi"))) ||
-            (clMode && (argument.starts_with("/Yu") || argument.starts_with("/Yc")))) {
+            (clMode && argument.starts_with("/Fi"))) {
             error = "Response/plugin/module/opaque PCH command is not a textual semantic unit";
             return {};
         }
@@ -249,7 +433,7 @@ std::optional<SemanticCommand> semanticCommand(const llvm::json::Object& request
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> disk(llvm::vfs::createPhysicalFileSystem().release());
     llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem> physical(new llvm::vfs::OverlayFileSystem(disk));
     llvm::IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> overlays(new llvm::vfs::InMemoryFileSystem);
-    std::set<std::string> paths;
+    std::set<std::string, semantic::PathLess> paths;
     std::size_t overlayBytes = 0;
     if (const auto* values = request.getArray("overlays"))
         for (const auto& value : *values) {

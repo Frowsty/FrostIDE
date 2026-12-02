@@ -79,5 +79,17 @@ TEST(RemoteTargets, WslAlwaysUsesNamedDistributionAndStructuredExecArgv) {
     configured.distribution.clear();
     EXPECT_FALSE(remoteTransportSpec(configured, "pass"));
 }
+TEST(RemoteTargets, ValidateRemoteWorkloadRejectsNativeSandboxPolicy) {
+    io::ProcessSpec workload;
+    workload.executable = "/usr/bin/env";
+    workload.workingDirectory = "/home/builder/source";
+    workload.killOnClose = true;
+    ASSERT_TRUE(validateRemoteWorkload(workload).has_value());
+
+    workload.sandbox = io::ProcessSandboxProfile{};
+    const auto rejected = validateRemoteWorkload(workload);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().code(), ErrorCode::Unsupported);
+}
 } // namespace
 } // namespace frost::build

@@ -61,13 +61,15 @@ class StageShTest(TempDirTestCase):
         bin_dir.mkdir(parents=True)
         shutil.copyfile("/bin/true", bin_dir / "frost")
         (bin_dir / "frost").chmod(0o755)
-        # stage.sh inspects the snapshot validator's dynamic dependencies as well as frost's.
-        shutil.copyfile("/bin/false", bin_dir / "frost-snapshot-validator")
-        (bin_dir / "frost-snapshot-validator").chmod(0o755)
-        for name in ("frost-analyzer", "frostide-mcp", "frost_held_read", "frost-extension-sandbox"):
-            self._executable(bin_dir / name, b"fixture " + name.encode())
-        self._executable(bin_dir / "frost-clang", b"isolated LLVM engine fixture")
+        # stage.sh inspects dynamic dependencies of every shipped FrostIDE ELF binary.
+        for name in ("frost-clang", "frost-analyzer", "frostide-mcp", "frost-snapshot-validator",
+                     "frost_held_read", "frost-extension-sandbox"):
+            shutil.copyfile("/bin/false" if name == "frost-snapshot-validator" else "/bin/true", bin_dir / name)
+            (bin_dir / name).chmod(0o755)
         self._executable(bin_dir / "crashpad_handler", b"\x7fELF crashpad fixture")
+        (bin_dir / "visualizers").mkdir(exist_ok=True)
+        shutil.copyfile(TOOLS.parent / "assets/visualizers/FrostCommon.natvis",
+                        bin_dir / "visualizers/FrostCommon.natvis")
         (bin_dir / "resources" / "themes").mkdir(parents=True)
         (bin_dir / "resources" / "themes" / "glacier-dark.ftheme").write_bytes(b"theme fixture")
         for name in ('lua54/lua', 'lua54/liblua54.so', 'licenses/Lua/lua.h'):
@@ -79,11 +81,14 @@ class StageShTest(TempDirTestCase):
     def _fake_sdk(self, root: Path | None = None) -> Path:
         """An SDK root holding every bundled tool, LuaLS with an install marker and a stale log."""
         sdk = (root or self.tmp) / "sdk"
-        for name in (f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-tidy", f"{LLVM}/bin/clang-scan-deps", f"{LLDB}/bin/lldb-dap", f"{LLDB}/bin/lldb-argdumper",
+        for name in (f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/llvm-readobj", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-tidy", f"{LLVM}/bin/clang-scan-deps", f"{LLDB}/bin/lldb-dap", f"{LLDB}/bin/lldb-argdumper",
                      f"{LUALS}/bin/lua-language-server"):
             self._executable(sdk / name, b"fixture " + name.encode())
+        llvm_major = _LOCK["llvm"]["version"].split(".")[0]
         vendor_members = ("bin/lua-language-server", "LICENSE", "main.lua", "script/files.lua", "meta/template/math.lua")
-        for name in (f"{LLVM}/lib/clang/23/include/stddef.h", f"{LLDB}/lib/liblldb.so.23.1.4",
+        for name in (f"{LLVM}/lib/clang/{llvm_major}/include/stddef.h",
+                     f"{LLVM}/lib/clang/{llvm_major}/lib/linux/libclang_rt.asan.a",
+                     f"{LLDB}/lib/liblldb.so.23.1.4",
                      *(f"{LUALS}/{name}" for name in vendor_members[1:]), f"{LUALS}/.frost-installed",
                      f"{LUALS}/log/service.log", f"{LUALS}/meta/Lua 5.4 en-us utf8/generated.lua"):
             (sdk / name).parent.mkdir(parents=True, exist_ok=True)
@@ -144,16 +149,24 @@ class StageShTest(TempDirTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"stage: ok {destination}", result.stdout)
         self.assertEqual((destination / "install_desktop.py").read_bytes(), (TOOLS / "install_desktop.py").read_bytes())
-        for name in ("resources/themes/glacier-dark.ftheme", "LICENSE", "NOTICE", "install_desktop.py",
+        llvm_major = _LOCK["llvm"]["version"].split(".")[0]
+        for name in ("resources/themes/glacier-dark.ftheme", "visualizers/FrostCommon.natvis",
+                     "LICENSE", "NOTICE", "install_desktop.py",
                      "licenses/luals-LICENSE.txt", "licenses/tree-sitter-LICENSE",
                      "lua54/lua", "lua54/liblua54.so", "licenses/Lua/lua.h",
                      "qt/lib/libQt6Core.so.6", "qt/plugins/platforms/libqxcb.so",
                      "qt/plugins/platforms/libqoffscreen.so", "qt/plugins/tls/libqopensslbackend.so",
                      "unity/com.frostide.editor/package.json",
-                     f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-tidy", f"{LLVM}/bin/clang-scan-deps", f"{LLVM}/lib/clang/23/include/stddef.h", f"{LLDB}/bin/lldb-dap",
+                     f"{LLVM}/bin/llvm-cov", f"{LLVM}/bin/llvm-profdata", f"{LLVM}/bin/llvm-readobj",
+                     f"{LLVM}/bin/clangd", f"{LLVM}/bin/clang-tidy", f"{LLVM}/bin/clang-scan-deps",
+                     f"{LLVM}/lib/clang/{llvm_major}/include/stddef.h", f"{LLDB}/bin/lldb-dap",
                      f"{LLDB}/bin/lldb-argdumper", f"{LLDB}/lib/liblldb.so.23.1.4", f"{LUALS}/bin/lua-language-server",
                      f"{LUALS}/main.lua", f"{LUALS}/script/files.lua"):
             self.assertTrue((destination / name).is_file(), name)
+        self.assertFalse((destination / LLVM / "lib" / "clang" / llvm_major / "lib").exists(),
+                         "unused compiler-rt static archives must not be staged")
+        self.assertEqual((destination / "visualizers/FrostCommon.natvis").read_bytes(),
+                         (build / "src/app/Debug/visualizers/FrostCommon.natvis").read_bytes())
         bin_dir = build / "src" / "app" / "Debug"
         for name in ("frost-clang", "frost-analyzer", "frostide-mcp", "frost-snapshot-validator",
                      "frost_held_read", "crashpad_handler", "frost-extension-sandbox"):
@@ -226,7 +239,12 @@ class StageShTest(TempDirTestCase):
         self.assertEqual((cached_stage / "licenses/ICU.txt").read_bytes(), notice_bytes)
 
     def test_a_missing_bundled_tool_fails_before_staging(self) -> None:
-        cases = {"clang-scan-deps": f"{LLVM}/bin/clang-scan-deps", "LLVM coverage tool": f"{LLVM}/bin/llvm-cov", "clangd": f"{LLVM}/bin/clangd", "clang-tidy": f"{LLVM}/bin/clang-tidy", "clangd resource directory": f"{LLVM}/lib/clang",
+        cases = {"clang-scan-deps": f"{LLVM}/bin/clang-scan-deps",
+                 "LLVM coverage tool": f"{LLVM}/bin/llvm-cov",
+                 "LLVM readobj": f"{LLVM}/bin/llvm-readobj",
+                 "clangd": f"{LLVM}/bin/clangd",
+                 "clang-tidy": f"{LLVM}/bin/clang-tidy",
+                 "clangd resource directory": f"{LLVM}/lib/clang",
                  "lldb-dap file": f"{LLDB}/bin/lldb-dap"}
         for tool, missing in cases.items():
             with self.subTest(tool=tool), tempfile.TemporaryDirectory(dir=self.tmp) as scratch:
@@ -237,7 +255,8 @@ class StageShTest(TempDirTestCase):
                 destination = root / "missing-tool"
                 result = self._stage(build, sdk, destination)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn(f"stage: FAIL missing bundled {tool}", result.stdout)
+                expected = "LLVM coverage tool" if tool == "LLVM readobj" else tool
+                self.assertIn(f"stage: FAIL missing bundled {expected}", result.stdout)
                 self.assertFalse(destination.exists(), "nothing is staged without the tool")
 
     def test_missing_or_changed_luals_archive_fails_before_staging(self) -> None:
@@ -331,6 +350,28 @@ class StageShTest(TempDirTestCase):
         result = self._stage(build, sdk, destination)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("libraries that do not resolve: libgone.so => not found", result.stdout)
+        self.assertFalse(destination.exists())
+
+    def test_unresolved_libraries_in_frost_clang_fail_the_stage(self) -> None:
+        build, sdk = self._fake_build(), self._fake_sdk()
+        compiler = shutil.which("clang") or shutil.which("cc")
+        if compiler is None:
+            self.fail("clang of the pinned LLVM is required (source ~/sdk/env.sh)")
+        library_dir = self.tmp / "lib_clang"
+        library_dir.mkdir()
+        (self.tmp / "gone_clang.c").write_text("int gone(void) { return 0; }\n", encoding="utf-8")
+        (self.tmp / "main_clang.c").write_text("int gone(void);\nint main(void) { return gone(); }\n", encoding="utf-8")
+        subprocess.run([compiler, "-shared", "-fPIC", "-o", str(library_dir / "libgone.so"),
+                        str(self.tmp / "gone_clang.c")], check=True)
+        helper = build / "src" / "app" / "Debug" / "frost-clang"
+        subprocess.run([compiler, "-o", str(helper), str(self.tmp / "main_clang.c"), f"-L{library_dir}", "-lgone"],
+                       check=True)
+        (library_dir / "libgone.so").unlink()
+        destination = self.tmp / "unresolved-clang"
+        result = self._stage(build, sdk, destination)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unresolved dependency in", result.stdout)
+        self.assertIn("frost-clang", result.stdout)
         self.assertFalse(destination.exists())
 
 

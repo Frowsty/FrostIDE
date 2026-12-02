@@ -293,11 +293,12 @@ Result<void> validateRemoteWorkload(const io::ProcessSpec& workload) {
         !workload.killOnClose || workload.rawArguments)
         return fail(ErrorCode::InvalidArgument,
                     "Remote workload needs absolute Linux program/cwd, structured argv and owned-tree lifetime");
-    if (workload.residentMemoryLimitBytes || workload.pseudoTerminal || workload.newConsole ||
+    if (workload.sandbox || workload.residentMemoryLimitBytes || workload.pseudoTerminal || workload.newConsole ||
         !workload.desktop.empty() || !workload.posixInheritedFds.empty() ||
         workload.imagePathForm != io::ImagePathForm::Auto)
-        return fail(ErrorCode::Unsupported,
-                    "Remote execution cannot silently drop native memory, terminal, desktop or descriptor policies");
+        return fail(
+            ErrorCode::Unsupported,
+            "Remote execution cannot silently drop native sandbox, memory, terminal, desktop or descriptor policies");
     if (workload.arguments.size() > 4096)
         return fail(ErrorCode::OutOfRange, "Remote workload argv exceeds budget");
     for (const auto& arg : workload.arguments)

@@ -11,6 +11,8 @@
 
 #include <condition_variable>
 #include <deque>
+#include <exception>
+#include <format>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -24,6 +26,7 @@ constexpr auto kWaitSlice = std::chrono::milliseconds(100);
 // The pause after a wait that returned Timeout at once (the scripted double does), so it does not spin.
 constexpr auto kIdlePause = std::chrono::milliseconds(20);
 constexpr std::size_t kReadChunk = 16 * 1024;
+constexpr std::size_t kMaxQueuedInputBytes = 16 * 1024 * 1024;
 
 } // namespace
 
@@ -85,6 +88,7 @@ struct RunSession::State {
     bool done FROST_GUARDED_BY(stateMutex) = false;
     int readersDone FROST_GUARDED_BY(stateMutex) = 0;
     std::deque<std::string> input FROST_GUARDED_BY(stateMutex);
+    std::size_t inputBytes FROST_GUARDED_BY(stateMutex) = 0;
     bool inputClosed FROST_GUARDED_BY(stateMutex) = false; // closeInput() was called.
     bool stdinBroken FROST_GUARDED_BY(stateMutex) = false; // A write failed (the program closed stdin).
     bool writerQuit FROST_GUARDED_BY(stateMutex) = false;
@@ -148,6 +152,8 @@ struct RunSession::State {
                     stateChanged.wait(lock.native());
                 }
                 if (writerQuit) {
+                    input.clear();
+                    inputBytes = 0;
                     return; // The program is gone; queued input is dropped.
                 }
                 if (input.empty()) {
@@ -155,6 +161,7 @@ struct RunSession::State {
                 } else {
                     bytes = std::move(input.front());
                     input.pop_front();
+                    inputBytes -= bytes.size();
                 }
             }
             if (closeNow) {
@@ -166,6 +173,7 @@ struct RunSession::State {
                     LockGuard lock(stateMutex);
                     stdinBroken = true;
                     input.clear();
+                    inputBytes = 0;
                 }
                 process->closeStdin();
                 return;
@@ -206,6 +214,8 @@ struct RunSession::State {
         if (abandon) {
             process->abandonOutput();
         }
+        // Unblock any writer stuck on a full stdin pipe held open by a surviving descendant.
+        process->abandonStdin();
     }
 
     void waitForExit() {
@@ -249,6 +259,7 @@ struct RunSession::State {
         } else {
             releaseLeftovers();
         }
+        process->abandonStdin();
         if (stdoutReader.joinable()) {
             stdoutReader.join();
         }
@@ -300,18 +311,46 @@ Result<std::unique_ptr<RunSession>> RunSession::start(io::IProcessLauncher& laun
     state->pid = state->process->pid();
     state->stdinPipe = spec.stdinMode == io::Stdio::Pipe;
     State* raw = state.get();
-    if (spec.stdoutMode == io::Stdio::Pipe) {
-        ++state->readersExpected;
-        state->stdoutReader = std::thread([raw] { raw->readStream(RunStream::Stdout); });
+    const auto rollbackThreads = [&] {
+        {
+            LockGuard lock(state->stateMutex);
+            state->stopRequested = true;
+            state->writerQuit = true;
+        }
+        state->stateChanged.notify_all();
+        state->process->abandonStdin();
+        static_cast<void>(state->process->terminate());
+        state->process->abandonOutput();
+        if (state->stdoutReader.joinable()) {
+            state->stdoutReader.join();
+        }
+        if (state->stderrReader.joinable()) {
+            state->stderrReader.join();
+        }
+        if (state->writer.joinable()) {
+            state->writer.join();
+        }
+    };
+    try {
+        if (spec.stdoutMode == io::Stdio::Pipe) {
+            ++state->readersExpected;
+            state->stdoutReader = std::thread([raw] { raw->readStream(RunStream::Stdout); });
+        }
+        if (spec.stderrMode == io::Stdio::Pipe) {
+            ++state->readersExpected;
+            state->stderrReader = std::thread([raw] { raw->readStream(RunStream::Stderr); });
+        }
+        if (state->stdinPipe) {
+            state->writer = std::thread([raw] { raw->writeInput(); });
+        }
+        state->waiter = std::thread([raw] { raw->waitForExit(); });
+    } catch (const std::exception& error) {
+        rollbackThreads();
+        return fail(ErrorCode::IoError, std::format("cannot start run session thread: {}", error.what()));
+    } catch (...) {
+        rollbackThreads();
+        return fail(ErrorCode::IoError, "cannot start run session thread");
     }
-    if (spec.stderrMode == io::Stdio::Pipe) {
-        ++state->readersExpected;
-        state->stderrReader = std::thread([raw] { raw->readStream(RunStream::Stderr); });
-    }
-    if (state->stdinPipe) {
-        state->writer = std::thread([raw] { raw->writeInput(); });
-    }
-    state->waiter = std::thread([raw] { raw->waitForExit(); });
     return std::unique_ptr<RunSession>(new RunSession(std::move(state)));
 }
 
@@ -348,6 +387,10 @@ Result<void> RunSession::writeInput(std::string bytes) {
         if (m_state->exited) {
             return fail(ErrorCode::NotFound, "the program has exited");
         }
+        if (m_state->inputBytes + bytes.size() > kMaxQueuedInputBytes && !m_state->input.empty()) {
+            return fail(ErrorCode::Busy, "the program's input queue is full");
+        }
+        m_state->inputBytes += bytes.size();
         m_state->input.push_back(std::move(bytes));
     }
     m_state->stateChanged.notify_all();

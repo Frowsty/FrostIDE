@@ -209,9 +209,14 @@ public:
     Result<std::vector<io::ContainedProcess>> containedProcesses() override { return m_process->containedProcesses(); }
 
     void close() noexcept override {
-        if (m_closing.exchange(true, std::memory_order_acq_rel)) {
+        // Serialize concurrent callers (e.g. ~PosixPty() racing explicit close()) so the second
+        // caller waits for m_reader.join() instead of destroying a joinable std::thread.
+        LockGuard closeLock(m_closeMutex);
+        if (m_closed) {
             return;
         }
+        m_closing.store(true, std::memory_order_release);
+        m_closed = true;
         m_buffer.abandon();
         const char wake = 1;
         static_cast<void>(::write(m_wakeWrite.get(), &wake, 1));
@@ -258,6 +263,8 @@ private:
         m_buffer.finish();
     }
 
+    Mutex m_closeMutex;
+    bool m_closed FROST_GUARDED_BY(m_closeMutex) = false;
     Mutex m_writeMutex;
     Fd m_master FROST_GUARDED_BY(m_writeMutex);
     // The master's number for the reader thread, which only reads; close() resets m_master after joining it.

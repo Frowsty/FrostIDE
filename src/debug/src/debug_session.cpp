@@ -91,7 +91,7 @@ void DebugSession::State::initialized(Result<rpc::Json> body) {
             LockGuard lock(mutex);
             caps = found;
         }
-        if (IDebugAdapterClient* const live = adapter.load()) {
+        if (auto live = acquireClient()) {
             live->setSupportsCancel(found.supportsCancelRequest);
         }
         afterStartup([weak = weak(), found] {
@@ -249,8 +249,8 @@ void DebugSession::State::disconnect(bool terminateDebuggee) {
                      }
                  }
                  completed->set_value(response ? Result<void>{} : Result<void>(std::unexpected(response.error())));
-                 if (IDebugAdapterClient* const client = self->adapter.load()) {
-                     client->close();
+                 if (auto live = self->acquireClient()) {
+                     live->close();
                  }
              } else {
                  completed->set_value(
@@ -535,25 +535,31 @@ std::unique_ptr<DebugSession> DebugSession::start(AdapterFactory factory, rpc::J
     }
     {
         LockGuard lock(state->mutex);
-        state->client = std::move(*client);
-        state->adapter.store(state->client.get());
+        state->client = std::shared_ptr<IDebugAdapterClient>(std::move(*client));
+        state->adapter.store(state->client.get(), std::memory_order_release);
     }
     state->sendInitialize();
     return session;
 }
 
 DebugSession::~DebugSession() {
-    m_state->silent.store(true);
-    std::unique_ptr<IDebugAdapterClient> client;
+    m_state->silent.store(true, std::memory_order_release);
+    std::shared_ptr<IDebugAdapterClient> client;
     {
         LockGuard lock(m_state->mutex);
+        m_state->adapter.store(nullptr, std::memory_order_release);
         client = std::move(m_state->client);
     }
     if (client) {
         client->close();
-        client.reset(); // Joins the client's threads; their handlers see `silent`.
+        {
+            UniqueLock lock(m_state->mutex);
+            while (m_state->activeClientCalls != 0) {
+                m_state->clientCallsDone.wait(lock.native());
+            }
+        }
+        client.reset(); // Sole owner now: joins the client's threads; their handlers see `silent`.
     }
-    m_state->adapter.store(nullptr);
 }
 
 DebugState DebugSession::state() const {
@@ -611,8 +617,10 @@ std::uint64_t DebugSession::inspectionGeneration() const {
 bool DebugSession::readOnly() const noexcept { return m_state->readOnly; }
 std::string_view DebugSession::adapterId() const noexcept { return m_state->adapterId; }
 std::optional<std::uint64_t> DebugSession::sentMessageCount() const {
-    LockGuard lock(m_state->mutex);
-    return m_state->client ? m_state->client->sentMessageCount() : std::nullopt;
+    if (auto client = m_state->acquireClient()) {
+        return client->sentMessageCount();
+    }
+    return std::nullopt;
 }
 
 bool DebugSession::canTerminateDebuggee() const {
@@ -679,7 +687,7 @@ Result<void> DebugSession::terminateDebuggee(std::int64_t expectedPid, Terminate
                         done(response ? Result<void>{} : Result<void>(std::unexpected(response.error())));
                 });
                 if (response && !terminateRequest)
-                    if (auto* client = self->adapter.load())
+                    if (auto client = self->acquireClient())
                         client->close();
             });
     });
@@ -786,7 +794,7 @@ Result<void> DebugSession::cancelAttachedPreparation() {
             m_state->ordinaryStopRequested = true;
             m_state->stopRequested = true;
         }
-        if (IDebugAdapterClient* const client = m_state->adapter.load())
+        if (auto client = m_state->acquireClient())
             client->close();
     });
     return result;
@@ -799,7 +807,7 @@ void DebugSession::kill() {
             m_state->ordinaryStopRequested = true;
             m_state->stopRequested = true;
         }
-        if (IDebugAdapterClient* const client = m_state->adapter.load())
+        if (auto client = m_state->acquireClient())
             client->close();
     });
 }

@@ -20,10 +20,17 @@
 
 #include "editor/editor_harness.hpp"
 #include "vcs/git_fixture.hpp"
+#include <QApplication>
 #include <QCheckBox>
+#include <QDialog>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPushButton>
+#include <QTimer>
 #include <QTreeView>
 #include <gtest/gtest.h>
 
@@ -436,6 +443,137 @@ TEST(GitUiE2E, TheBranchWidgetChecksOutCreatesAndReportsARefusedCheckout) {
     EXPECT_EQ(controller->currentBranch(), QStringLiteral("topic"));
     EXPECT_EQ(widget->text(), QStringLiteral("topic"));
     widget->newBranchPrompt()->closePopup(Popup::CloseReason::Accepted);
+
+    // Current local branch submenu omits destructive self-actions (Checkout/Merge/Rebase/Delete).
+    controller->readBranches();
+    ASSERT_TRUE(controller->waitForIdle(kWait));
+    std::unique_ptr<QMenu> menu(widget->buildMenu(&window));
+    ASSERT_NE(menu, nullptr);
+    QMenu* currentBranchMenu = nullptr;
+    for (QAction* act : menu->actions()) {
+        if (act->menu() != nullptr && act->text().contains(QStringLiteral("(current)"))) {
+            currentBranchMenu = act->menu();
+            break;
+        }
+    }
+    ASSERT_NE(currentBranchMenu, nullptr);
+    QStringList currentActions;
+    for (QAction* act : currentBranchMenu->actions()) {
+        if (!act->isSeparator()) {
+            currentActions.push_back(act->text());
+        }
+    }
+    EXPECT_TRUE(currentActions.contains(QStringLiteral("Rename Branch...")));
+    EXPECT_FALSE(currentActions.contains(QStringLiteral("Delete Branch")));
+    EXPECT_FALSE(currentActions.contains(QStringLiteral("Checkout")));
+}
+
+TEST(GitUiE2E, UnstashDropConfirmsRenumbersRemainingStashesAndDisablesButtonsWhenEmpty) {
+    FROST_REQUIRE_OFFSCREEN();
+    TempRepo repo("ui-stash-drop");
+    repo.init();
+    repo.write("a.txt", "base\n");
+    repo.commitAll("initial");
+    repo.write("a.txt", "first change\n");
+    repo.git({"stash", "push", "-m", "first stash"});
+    repo.write("a.txt", "second change\n");
+    repo.git({"stash", "push", "-m", "second stash"});
+
+    auto controller = controllerFor(repo);
+    QWidget window;
+    window.resize(400, 200);
+    auto* widget = new BranchStatusWidget(*controller, &window);
+    window.show();
+
+    bool verifiedDialog = false;
+    QTimer driver;
+    driver.setInterval(10);
+    QObject::connect(&driver, &QTimer::timeout, &window, [&] {
+        QDialog* dialog = nullptr;
+        for (QWidget* top : QApplication::topLevelWidgets()) {
+            if (auto* d = qobject_cast<QDialog*>(top);
+                d != nullptr && d->isVisible() && d->windowTitle() == QStringLiteral("Unstash Changes")) {
+                dialog = d;
+                break;
+            }
+        }
+        if (dialog == nullptr) {
+            return;
+        }
+        driver.stop();
+        auto* list = dialog->findChild<QListWidget*>();
+        ASSERT_NE(list, nullptr);
+        QPushButton* popBtn = nullptr;
+        QPushButton* applyBtn = nullptr;
+        QPushButton* dropBtn = nullptr;
+        for (QPushButton* btn : dialog->findChildren<QPushButton*>()) {
+            if (btn->text() == QStringLiteral("Pop Stash"))
+                popBtn = btn;
+            else if (btn->text() == QStringLiteral("Apply Stash"))
+                applyBtn = btn;
+            else if (btn->text() == QStringLiteral("Drop Stash"))
+                dropBtn = btn;
+        }
+        ASSERT_NE(popBtn, nullptr);
+        ASSERT_NE(applyBtn, nullptr);
+        ASSERT_NE(dropBtn, nullptr);
+        ASSERT_EQ(list->count(), 2);
+        EXPECT_EQ(list->item(0)->data(Qt::UserRole).toInt(), 0);
+        EXPECT_EQ(list->item(1)->data(Qt::UserRole).toInt(), 1);
+        EXPECT_TRUE(popBtn->isEnabled());
+        EXPECT_TRUE(applyBtn->isEnabled());
+        EXPECT_TRUE(dropBtn->isEnabled());
+
+        const auto clickDropWithAnswer = [&](QMessageBox::StandardButton button) {
+            QTimer::singleShot(0, dialog, [button] {
+                for (QWidget* top : QApplication::topLevelWidgets()) {
+                    if (auto* box = qobject_cast<QMessageBox*>(top); box != nullptr && box->isVisible()) {
+                        if (QAbstractButton* target = box->button(button)) {
+                            target->click();
+                        }
+                        break;
+                    }
+                }
+            });
+            dropBtn->click();
+        };
+
+        // Declining confirmation keeps both stashes intact.
+        list->setCurrentRow(0);
+        clickDropWithAnswer(QMessageBox::No);
+        EXPECT_EQ(list->count(), 2);
+
+        // Confirming drop of stash@{0} renumbers remaining stash@{1} -> stash@{0}.
+        clickDropWithAnswer(QMessageBox::Yes);
+        ASSERT_EQ(list->count(), 1);
+        EXPECT_EQ(list->item(0)->data(Qt::UserRole).toInt(), 0);
+        EXPECT_TRUE(list->item(0)->text().startsWith(QStringLiteral("stash@{0}:")))
+            << list->item(0)->text().toStdString();
+        EXPECT_TRUE(list->item(0)->text().contains(QStringLiteral("first stash")));
+        ASSERT_TRUE(controller->waitForIdle(kWait));
+
+        // Dropping the last stash disables Pop/Apply/Drop buttons.
+        clickDropWithAnswer(QMessageBox::Yes);
+        EXPECT_EQ(list->count(), 0);
+        EXPECT_FALSE(popBtn->isEnabled());
+        EXPECT_FALSE(applyBtn->isEnabled());
+        EXPECT_FALSE(dropBtn->isEnabled());
+        ASSERT_TRUE(controller->waitForIdle(kWait));
+
+        verifiedDialog = true;
+        dialog->reject();
+    });
+    driver.start();
+    widget->runItem(QStringLiteral("unstash:"));
+    ASSERT_TRUE(controller->waitForIdle(kWait));
+    const auto deadline = std::chrono::steady_clock::now() + kWait;
+    while (!verifiedDialog && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(5ms);
+    }
+    driver.stop();
+    EXPECT_TRUE(verifiedDialog);
+    EXPECT_TRUE(trimmed(repo.git({"stash", "list"})).empty());
 }
 
 TEST(GitUiE2E, TheActionsPushThroughTheControllerAndTheConsoleShowsTheCommands) {

@@ -24,6 +24,7 @@
 #include "automation_endpoint.hpp"
 #include "support/endpoint_client.hpp"
 #include "workbench_rig.hpp"
+#include <QLocalSocket>
 
 #include <algorithm>
 #include <atomic>
@@ -164,6 +165,17 @@ TEST(AutomationEndpoint, RefusesAFirstRequestOtherThanHelloAndAWrongToken) {
     const Json unknown = client.request("no.such.method");
     ASSERT_NE(unknown.find("error"), nullptr);
     EXPECT_EQ(unknown.find("error")->stringAt("code"), "NotFound");
+
+    // Pre-auth oversized payload (>1 MiB without newline) is rejected and disconnected cleanly.
+    {
+        QLocalSocket oversized;
+        oversized.connectToServer(QString::fromStdString((*endpoint)->serverName()));
+        ASSERT_TRUE(oversized.waitForConnected(5000));
+        const QByteArray flood(1024 * 1024 + 64, 'x');
+        oversized.write(flood);
+        oversized.flush();
+        EXPECT_TRUE(frost::app::test::waitFor([&] { return oversized.state() != QLocalSocket::ConnectedState; }, 10s));
+    }
 }
 
 TEST(AutomationEndpoint, ReportsDxcAndLiveProblemsAsDistinctSources) {

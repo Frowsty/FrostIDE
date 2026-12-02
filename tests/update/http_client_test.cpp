@@ -460,6 +460,49 @@ TEST(HttpClientTest, UrlValidationRejectsPlainHttpByDefaultAndMalformedUrls) {
         ASSERT_FALSE(res.has_value());
         EXPECT_EQ(res.error().code(), ErrorCode::PermissionDenied);
     }
+    // Backslashes in URLs or redirect locations are rejected to avoid parser differentials.
+    {
+        const auto parsed = parseAndValidateHttpUrl("https://api.github.com\\@evil.invalid/repos", false);
+        ASSERT_FALSE(parsed.has_value());
+        EXPECT_EQ(parsed.error().code(), ErrorCode::InvalidArgument);
+        const auto redirected = resolveRedirectUrl("https://api.github.com/a", "\\\\evil.invalid/b", false);
+        ASSERT_FALSE(redirected.has_value());
+    }
+}
+
+TEST(HttpClientTest, CrossOriginRedirectStripsAuthAndCustomHeaders) {
+    LoopbackHttpServer targetServer([](const CapturedHttpRequest&) -> CannedHttpResponse {
+        return CannedHttpResponse{200, "OK", {}, "redirected-ok"};
+    });
+    LoopbackHttpServer originServer([&](const CapturedHttpRequest&) -> CannedHttpResponse {
+        return CannedHttpResponse{302, "Found", {{"Location", targetServer.url("/asset")}}, ""};
+    });
+
+    auto policy = std::make_shared<NetworkPolicy>(false);
+    policy->grantSessionConsent();
+    PolicyGatedHttpClient client(createNativeHttpClient(), policy, "cross_origin_redirect_test");
+
+    HttpRequest req;
+    req.url = originServer.url("/start");
+    req.headers = {{"Authorization", "Bearer top-secret"}, {"X-Custom-Token", "private-value"}};
+    req.allowHttpLoopbackForTests = true;
+
+    const auto res = client.request(req);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(res->statusCode, 200);
+    EXPECT_EQ(res->bodyText(), "redirected-ok");
+
+    const auto originCaptured = originServer.capturedRequests();
+    ASSERT_EQ(originCaptured.size(), 1u);
+    EXPECT_NE(originCaptured[0].rawHeaders.find("top-secret"), std::string::npos);
+    EXPECT_NE(originCaptured[0].rawHeaders.find("private-value"), std::string::npos);
+
+    const auto targetCaptured = targetServer.capturedRequests();
+    ASSERT_EQ(targetCaptured.size(), 1u);
+    EXPECT_EQ(targetCaptured[0].rawHeaders.find("top-secret"), std::string::npos);
+    EXPECT_EQ(targetCaptured[0].rawHeaders.find("private-value"), std::string::npos);
+    EXPECT_EQ(targetCaptured[0].rawHeaders.find("Authorization"), std::string::npos);
+    EXPECT_EQ(targetCaptured[0].rawHeaders.find("X-Custom-Token"), std::string::npos);
 }
 
 TEST(HttpClientTest, NativeHttpClientSupportsHeadCustomHeadersAndRedirects) {

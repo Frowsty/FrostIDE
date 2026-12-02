@@ -20,6 +20,8 @@
 #include "frost/ui/shell/tool_window_manager.hpp"
 
 #include "find_util.hpp"
+#include <QMessageBox>
+#include <QPointer>
 
 #include <algorithm>
 #include <utility>
@@ -198,8 +200,61 @@ FindPopup* FindFeature::showPopup(bool replace) {
     m_popup = popup;
     connect(popup, &FindPopup::locationActivated, this, &FindFeature::openLocation);
     connect(popup, &FindPopup::openInFindWindowRequested, this, [this, popup] { openInFindWindow(*popup); });
-    connect(popup, &FindPopup::replaceRequested, this,
-            [this, popup](bool all) { static_cast<void>(this->replace(*popup, all)); });
+    connect(popup, &FindPopup::replaceRequested, this, [this, popup](bool all) {
+        QPointer<FindFeature> self(this);
+        QPointer<FindPopup> popupGuard(popup);
+        bool confirmedDialog = false;
+        if (all && popup->resultsCurrent() && popup->session() != nullptr) {
+            popup->session()->wait();
+            const search::ReplaceRequest preview = popup->session()->replaceRequest(std::nullopt);
+            if (preview.files.size() > 1U) {
+                std::size_t totalMatches = 0;
+                for (const search::ReplaceFilePlan& file : preview.files) {
+                    totalMatches += file.ranges.size();
+                }
+                confirmedDialog = true;
+                // Opening a modal dialog dismisses Qt::Popup windows; keep `popup` alive across exec()
+                // so confirming can complete Replace All and declining can re-show the popup intact.
+                popup->setDeleteOnClose(false);
+                QMessageBox confirm(
+                    QMessageBox::Question, label("Replace in Files"),
+                    label("Replace %1 occurrences across %2 files? Closed files will be modified on disk.")
+                        .arg(static_cast<qulonglong>(totalMatches))
+                        .arg(static_cast<qulonglong>(preview.files.size())),
+                    QMessageBox::Yes | QMessageBox::No);
+                confirm.setDefaultButton(QMessageBox::No);
+                connect(&m_window, &QObject::destroyed, &confirm, &QDialog::reject);
+                const int answer = confirm.exec();
+                if (!self || !popupGuard) {
+                    return;
+                }
+                popupGuard->setDeleteOnClose(true);
+                if (answer != QMessageBox::Yes) {
+                    if (!popupGuard->isOpen()) {
+                        popupGuard->showCentered(&m_window, 0.12);
+                    }
+                    return;
+                }
+            }
+        }
+        const auto& log = m_window.notifications().log();
+        const std::uint64_t beforeLastId = log.empty() ? 0U : log.back().id;
+        if (auto replaced = this->replace(*popupGuard, all);
+            !replaced && replaced.error().code() != ErrorCode::Cancelled) {
+            const auto& afterLog = m_window.notifications().log();
+            const std::uint64_t afterLastId = afterLog.empty() ? 0U : afterLog.back().id;
+            if (afterLastId == beforeLastId) {
+                m_window.notifications().notify(Notification{label("Replace in Files"),
+                                                             fromUtf8(replaced.error().message()),
+                                                             NotificationKind::Warning,
+                                                             std::nullopt,
+                                                             {}});
+            }
+        }
+        if (confirmedDialog && popupGuard && !popupGuard->isOpen()) {
+            popupGuard->deleteLater();
+        }
+    });
     connect(popup, &Popup::closed, this, [this, popup] { m_last = popup->settings(); });
     popup->showCentered(&m_window, 0.12);
     return popup;
@@ -258,9 +313,20 @@ Result<search::ReplaceSummary> FindFeature::replace(FindPopup& popup, bool all) 
                                                                                             : NotificationKind::Warning,
                                       std::nullopt,
                                       {}});
-    for (const Error& warning : summary->warnings) {
-        notifications.notify(Notification{label("Replacement saved with a warning"),
-                                          fromUtf8(warning.describe()),
+    if (!summary->warnings.empty()) {
+        QString warningText;
+        const std::size_t listed = std::min(summary->warnings.size(), kListedSkips);
+        for (std::size_t i = 0; i < listed; ++i) {
+            if (i > 0) {
+                warningText += QLatin1Char('\n');
+            }
+            warningText += fromUtf8(summary->warnings[i].describe());
+        }
+        if (summary->warnings.size() > listed) {
+            warningText += QLatin1Char('\n') + label("and %1 more").arg(summary->warnings.size() - listed);
+        }
+        notifications.notify(Notification{label("Replacement saved with warnings"),
+                                          std::move(warningText),
                                           NotificationKind::Warning,
                                           std::nullopt,
                                           {}});

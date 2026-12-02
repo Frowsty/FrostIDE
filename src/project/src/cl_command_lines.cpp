@@ -83,8 +83,38 @@ bool isDroppedClSwitch(std::string_view argument) noexcept {
             return true;
         }
     }
-    return name.starts_with('Y') || name.starts_with("MP") || name.starts_with("errorReport");
+    return name.starts_with('Y') || name.starts_with("MP") || name.starts_with("errorReport") ||
+           name.starts_with("sourceDependencies") || name.starts_with("ifcOutput");
 }
+
+namespace {
+// Dropped switches that accept a space-separated path operand when no operand is joined to the switch.
+bool droppedSwitchTakesSeparateOperand(std::string_view argument) noexcept {
+    if (argument.size() < 2 || (argument.front() != '/' && argument.front() != '-')) {
+        return false;
+    }
+    const std::string_view name = argument.substr(1);
+    static constexpr std::array<std::string_view, 13> kSeparateOperand{"Fo",
+                                                                       "Fd",
+                                                                       "Fp",
+                                                                       "Fa",
+                                                                       "Fe",
+                                                                       "Fm",
+                                                                       "FR",
+                                                                       "Fr",
+                                                                       "Fi",
+                                                                       "Yc",
+                                                                       "sourceDependencies",
+                                                                       "sourceDependencies:directives",
+                                                                       "ifcOutput"};
+    for (std::string_view flag : kSeparateOperand) {
+        if (name == flag) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
 
 std::string clangTargetForPlatform(std::string_view platform) {
     if (detail::iequals(platform, "x64")) {
@@ -93,11 +123,14 @@ std::string clangTargetForPlatform(std::string_view platform) {
     if (detail::iequals(platform, "Win32") || detail::iequals(platform, "x86")) {
         return "i686-pc-windows-msvc";
     }
+    if (detail::iequals(platform, "ARM64EC")) {
+        return "arm64ec-pc-windows-msvc";
+    }
     if (detail::iequals(platform, "ARM64")) {
         return "aarch64-pc-windows-msvc";
     }
     if (detail::iequals(platform, "ARM")) {
-        return "armv7-pc-windows-msvc";
+        return "thumbv7-pc-windows-msvc";
     }
     return {};
 }
@@ -133,6 +166,10 @@ std::vector<std::string> translatedClArguments(std::string_view commandLine) {
             continue;
         }
         if (isDroppedClSwitch(argument)) {
+            if (droppedSwitchTakesSeparateOperand(argument) && i + 1 < raw.size() && !raw[i + 1].empty() &&
+                !raw[i + 1].starts_with('/') && !raw[i + 1].starts_with('-')) {
+                ++i;
+            }
             continue;
         }
         // Keep Clang-only warnings from becoming hard red errors in MSVC solutions built with /WX.

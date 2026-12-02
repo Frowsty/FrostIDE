@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <format>
 #include <mutex>
 #include <stdexcept>
@@ -194,6 +196,48 @@ TEST(LogLevels, NamesRoundTripAndParseIgnoresCase) {
     EXPECT_FALSE(frost::log::parseLevel("", parsed));
     EXPECT_EQ(parsed, Level::Error);
     EXPECT_EQ(frost::log::toString(static_cast<Level>(42)), "?");
+}
+
+TEST(LogLifetime, SetSinkDrainsInFlightWritersBeforeReturning) {
+    struct BlockingSink final : frost::log::ISink {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        std::atomic<bool> completed{false};
+        void write(Level, std::string_view, std::string_view) noexcept override {
+            entered.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            completed.store(true, std::memory_order_release);
+        }
+        void flush() noexcept override {}
+    };
+
+    BlockingSink sink;
+    const Level previousLevel = frost::log::level();
+    frost::log::setLevel(Level::Info);
+    frost::log::ISink* previousSink = frost::log::setSink(&sink);
+
+    std::thread writer([] { frost::log::writeRecord(Level::Info, "test", "in-flight"); });
+    while (!sink.entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> swapReturned{false};
+    std::thread swapper([&] {
+        EXPECT_EQ(frost::log::setSink(previousSink), &sink);
+        swapReturned.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(swapReturned.load(std::memory_order_acquire));
+
+    sink.release.store(true, std::memory_order_release);
+    swapper.join();
+    writer.join();
+    EXPECT_TRUE(sink.completed.load(std::memory_order_acquire));
+    EXPECT_TRUE(swapReturned.load(std::memory_order_acquire));
+    frost::log::setLevel(previousLevel);
 }
 
 } // namespace

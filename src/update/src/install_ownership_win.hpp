@@ -19,6 +19,7 @@ namespace frost::update::detail {
 inline constexpr std::string_view kInstallReceipt = ".frost-install.json";
 inline constexpr std::string_view kReleaseFloor = "installed-release.json";
 inline constexpr std::size_t kInstallReceiptLimit = 4 * 1024 * 1024;
+inline constexpr std::size_t kInstallFileLimit = 512ULL * 1024ULL * 1024ULL;
 inline constexpr std::size_t kInstallEntryLimit = 32768;
 using OwnedFiles = std::map<std::string, std::string, std::less<>>;
 using InstallDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
@@ -121,7 +122,7 @@ inline Result<void> hashInstallTree(io::IFileSystem& fs, std::string_view root, 
         auto path = io::joinPath(root, name);
         if (!path)
             return std::unexpected(path.error());
-        auto bytes = fs.readFile(*path);
+        auto bytes = fs.readFileSnapshot(*path, kInstallFileLimit);
         if (!bytes)
             return std::unexpected(bytes.error());
         result.emplace(std::move(name), ownedFileHash(*bytes));

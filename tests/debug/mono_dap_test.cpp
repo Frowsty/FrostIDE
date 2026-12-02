@@ -607,5 +607,37 @@ TEST(MonoDap, LaterVerifiedSourceFindsChildDomainAfterTypelessAssemblyInfo) {
     EXPECT_TRUE(requestSync(**client, "disconnect"));
     EXPECT_TRUE(runtime.disposed);
 }
+TEST(MonoDap, CancelCancelsOnlyTargetRequestAndKeepsSessionAlive) {
+    ScriptedMono runtime;
+    auto client = monoAdapterFactory(runtime.target())({});
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(requestSync(**client, "attach"));
+
+    constexpr std::size_t kQueued = 16;
+    std::vector<std::promise<Result<rpc::Json>>> promises(kQueued);
+    std::vector<std::future<Result<rpc::Json>>> futures;
+    futures.reserve(kQueued);
+    std::vector<std::int64_t> seqs;
+    seqs.reserve(kQueued);
+    for (std::size_t i = 0; i < kQueued; ++i) {
+        futures.push_back(promises[i].get_future());
+        seqs.push_back((*client)->request("threads", rpc::Json::object(), [&promises, i](Result<rpc::Json> r) {
+            promises[i].set_value(std::move(r));
+        }));
+    }
+    const std::int64_t cancelledSeq = seqs.back();
+    (*client)->cancel(cancelledSeq);
+
+    for (auto& f : futures) {
+        ASSERT_EQ(f.wait_for(5s), std::future_status::ready);
+        static_cast<void>(f.get());
+    }
+
+    // Cancelling one request must NOT terminate the Mono debug session: subsequent requests succeed.
+    EXPECT_FALSE((*client)->closed());
+    EXPECT_TRUE(requestSync(**client, "threads"));
+    EXPECT_TRUE(requestSync(**client, "disconnect"));
+    EXPECT_TRUE(runtime.disposed);
+}
 } // namespace
 } // namespace frost::debug::mono

@@ -9,15 +9,27 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <wincrypt.h>
+#else
+#include <sys/random.h>
+
+#include <cerrno>
+#endif
+
 namespace frost::build {
 namespace {
 using namespace std::chrono_literals;
-std::atomic<std::uint64_t> sequence{0};
 std::string hex(std::string_view bytes) {
     constexpr char digits[] = "0123456789abcdef";
     std::string result;
@@ -28,6 +40,30 @@ std::string hex(std::string_view bytes) {
         result += digits[c & 15];
     }
     return result;
+}
+Result<std::string> generateRemoteToken() {
+    std::array<unsigned char, 16> bytes{};
+#ifdef _WIN32
+    HCRYPTPROV provider = 0;
+    if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+        return fail(ErrorCode::IoError, "CryptAcquireContextW failed while generating remote token");
+    const BOOL ok = CryptGenRandom(provider, static_cast<DWORD>(bytes.size()), bytes.data());
+    CryptReleaseContext(provider, 0);
+    if (!ok)
+        return fail(ErrorCode::IoError, "CryptGenRandom failed while generating remote token");
+#else
+    std::size_t filled = 0;
+    while (filled < bytes.size()) {
+        const ssize_t n = ::getrandom(bytes.data() + filled, bytes.size() - filled, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return fail(ErrorCode::IoError, "getrandom failed while generating remote token");
+        }
+        filled += static_cast<std::size_t>(n);
+    }
+#endif
+    return "frost-remote-" + hex(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 Result<std::string> unhex(std::string_view text) {
     if (text.size() > 16384 || text.size() % 2 != 0)
@@ -483,7 +519,10 @@ Result<std::unique_ptr<io::IProcess>> RemoteProcessLauncher::launch(const io::Pr
     auto spec = remoteTransportSpec(m_target, detail::kRemoteGuard);
     if (!spec)
         return std::unexpected(spec.error());
-    const auto token = "frost-remote-" + std::to_string(++sequence);
+    auto tokenResult = generateRemoteToken();
+    if (!tokenResult)
+        return std::unexpected(std::move(tokenResult.error()));
+    const std::string token = std::move(*tokenResult);
     auto argv = rpc::Json::array();
     argv.push(workload.executable);
     for (const auto& arg : workload.arguments)

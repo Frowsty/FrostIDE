@@ -97,6 +97,32 @@ TEST(FindCompileCommands, SearchesTheKnownPlacesInOrder) {
     EXPECT_FALSE(findCompileCommands(fs, "relative").has_value());
 }
 
+TEST(FindCompileCommands, PrefersNewestMtimeAmongConventionalBuildDirectories) {
+    frost::ManualClock clock;
+    MemFs fs(clock);
+    ASSERT_TRUE(fs.createDirectories(root()).has_value());
+
+    clock.advance(std::chrono::seconds(10));
+    touch(fs, under("build/alpha/compile_commands.json"));
+    clock.advance(std::chrono::seconds(10));
+    touch(fs, under("build/zebra/compile_commands.json"));
+    auto chosen = findCompileCommands(fs, root());
+    ASSERT_TRUE(chosen.has_value() && chosen->has_value());
+    EXPECT_EQ((*chosen)->directory, under("build/zebra")) << "newer mtime beats alphabetical order";
+
+    clock.advance(std::chrono::seconds(10));
+    touch(fs, under("cmake-build-release/compile_commands.json"));
+    chosen = findCompileCommands(fs, root());
+    ASSERT_TRUE(chosen.has_value() && chosen->has_value());
+    EXPECT_EQ((*chosen)->directory, under("cmake-build-release"));
+
+    // Explicit root compile_commands.json still takes precedence.
+    touch(fs, under("compile_commands.json"));
+    chosen = findCompileCommands(fs, root());
+    ASSERT_TRUE(chosen.has_value() && chosen->has_value());
+    EXPECT_EQ((*chosen)->directory, root());
+}
+
 TEST(CompileCommandsProviders, ActiveBuildDirectoryFollowsTheProfile) {
     MemFs fs(frost::systemClock());
     std::string active;

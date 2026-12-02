@@ -28,6 +28,7 @@
 
 #include "engine_binding_integration.hpp"
 #include "language_bridge.hpp"
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QTimer>
 
@@ -223,11 +224,13 @@ sched::Task<void> prepareLuaPlanTask(io::IFileSystem* fs, std::shared_ptr<Workbe
                                      std::function<void(LuaPlan, std::optional<std::string>)> onReady) {
     LuaPlan plan = planLua(*fs, luaStatePtr->hosts, runtime, stateDirectory, root);
     std::optional<std::string> overridePath = writeHostLibraryOverrideIfNeeded(*fs, stateDirectory, root, plan);
-    if (self) {
+    if (QCoreApplication* app = QCoreApplication::instance()) {
         QMetaObject::invokeMethod(
-            self.data(),
-            [onReady = std::move(onReady), plan = std::move(plan), overridePath = std::move(overridePath)]() mutable {
-                onReady(std::move(plan), std::move(overridePath));
+            app,
+            [self, onReady = std::move(onReady), plan = std::move(plan),
+             overridePath = std::move(overridePath)]() mutable {
+                if (self)
+                    onReady(std::move(plan), std::move(overridePath));
             },
             Qt::QueuedConnection);
     }
@@ -238,13 +241,26 @@ sched::Task<void> runLuaInspectTask(io::IProcessLauncher* launcher, io::IFileSys
                                     lang::LuaInspectOptions options, QPointer<Workbench> self,
                                     std::function<void(Result<std::vector<lang::FileDiagnostics>>)> onDone) {
     auto result = lang::inspectLuaDirectory(*launcher, *fs, options);
-    if (self) {
+    if (QCoreApplication* app = QCoreApplication::instance()) {
         QMetaObject::invokeMethod(
-            self.data(),
-            [onDone = std::move(onDone), result = std::move(result)]() mutable { onDone(std::move(result)); },
+            app,
+            [self, onDone = std::move(onDone), result = std::move(result)]() mutable {
+                if (self)
+                    onDone(std::move(result));
+            },
             Qt::QueuedConnection);
     }
     co_return;
+}
+
+template<class TaskHandle>
+void pruneReadyTasks(std::vector<TaskHandle>& handles) {
+    std::erase_if(handles, [](TaskHandle& handle) {
+        if (!handle.ready())
+            return false;
+        handle.join();
+        return true;
+    });
 }
 } // namespace
 
@@ -393,9 +409,9 @@ void Workbench::startLua(const std::string& root) {
         st.folderKeys = sortedFolderKeys(plan.folders);
         st.setInputs(std::move(plan.inputKeys));
         options.onLifecycle = [self = QPointer<Workbench>(this), generation] {
-            if (self)
+            if (QCoreApplication* app = QCoreApplication::instance())
                 QMetaObject::invokeMethod(
-                    self.data(),
+                    app,
                     [self, generation] {
                         if (!self)
                             return;
@@ -418,11 +434,11 @@ void Workbench::startLua(const std::string& root) {
                     },
                     Qt::QueuedConnection);
         };
-        // Both run on the reader thread; the queued calls die with this object.
+        // Both run on the reader thread; dispatch via QCoreApplication and re-check QPointer on the GUI thread.
         options.onProgress = [self = QPointer<Workbench>(this), generation](const lang::LuaProgress& progress) {
-            if (self)
+            if (QCoreApplication* app = QCoreApplication::instance())
                 QMetaObject::invokeMethod(
-                    self.data(),
+                    app,
                     [self, generation, progress] {
                         if (self)
                             self->onLuaProgress(generation, progress);
@@ -430,9 +446,9 @@ void Workbench::startLua(const std::string& root) {
                     Qt::QueuedConnection);
         };
         options.onRefresh = [self = QPointer<Workbench>(this), generation](std::string_view method) {
-            if (self)
+            if (QCoreApplication* app = QCoreApplication::instance())
                 QMetaObject::invokeMethod(
-                    self.data(),
+                    app,
                     [self, generation, method = std::string(method)] {
                         if (self)
                             self->onLuaRefresh(generation, method);
@@ -441,9 +457,17 @@ void Workbench::startLua(const std::string& root) {
         };
         m_lua = std::make_shared<lang::LuaService>(m_services.launcher, io::AsyncContext{*m_reactor, *m_pool},
                                                    std::move(options));
-        m_luaListener = m_lua->diagnostics().addListener([this](const lang::FileDiagnostics& data) {
-            QMetaObject::invokeMethod(this, [this, file = data.file] { onLuaDiagnostics(file); }, Qt::QueuedConnection);
-        });
+        m_luaListener =
+            m_lua->diagnostics().addListener([self = QPointer<Workbench>(this)](const lang::FileDiagnostics& data) {
+                if (QCoreApplication* app = QCoreApplication::instance())
+                    QMetaObject::invokeMethod(
+                        app,
+                        [self, file = data.file] {
+                            if (self)
+                                self->onLuaDiagnostics(file);
+                        },
+                        Qt::QueuedConnection);
+            });
         if (auto started = m_lua->start(); !started) {
             log::warn("workbench", "LuaLS startup: {}", started.error().describe());
             stopLua();
@@ -475,6 +499,7 @@ void Workbench::startLua(const std::string& root) {
     if (state.engineHost && state.engineHost->needsSchemaWarmup(m_services.fs, root)) {
         QPointer<Workbench> self(this);
         std::vector<std::string> args = std::move(*arguments);
+        pruneReadyTasks(m_retiredLua);
         m_retiredLua.push_back(m_pool->spawn(
             sched::Lane::UserVisible,
             prepareLuaPlanTask(&m_services.fs, m_luaState, m_luaRuntimeVersion, stateDirectory, root, self,
@@ -515,6 +540,7 @@ void Workbench::refreshLuaConfiguration() {
         const std::uint64_t generation = state.generation;
         const std::string root = m_projectRoot;
         QPointer<Workbench> self(this);
+        pruneReadyTasks(m_retiredLua);
         m_retiredLua.push_back(m_pool->spawn(
             sched::Lane::UserVisible,
             prepareLuaPlanTask(&m_services.fs, m_luaState, m_luaRuntimeVersion, stateDirectory, root, self,
@@ -688,6 +714,7 @@ void Workbench::stopLua() {
         m_liveMarkers.erase(lang::documentKey(view->path()));
         refreshMarkers(*view);
     }
+    pruneReadyTasks(m_retiredLua);
     auto old = std::move(m_lua);
     m_retiredLua.push_back(m_pool->spawn(sched::Lane::Background, stopOwnedLua(std::move(old))));
     refreshLiveProblems();
@@ -878,6 +905,7 @@ void Workbench::inspectLuaCodeAsync(std::string_view scopeDirectory,
     options.search = std::move(search);
     options.trusted = true;
     QPointer<Workbench> self(this);
+    pruneReadyTasks(m_retiredLua);
     m_retiredLua.push_back(m_pool->spawn(
         sched::Lane::UserVisible,
         runLuaInspectTask(&m_services.launcher, &m_services.fs, options, self,

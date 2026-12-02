@@ -27,6 +27,7 @@ namespace frost::diag {
 namespace {
 
 constinit std::atomic<ICrashReporter*> g_reporter{nullptr};
+constinit thread_local bool t_inContractViolation = false;
 
 // crashNow() through the registered reporter, or the same message and exit without one.
 [[noreturn]] void fatal(FatalReason reason, std::string_view message) noexcept {
@@ -131,6 +132,18 @@ void installLastChanceHandlers() noexcept {
 }
 
 void contractViolationHandler(const contracts::Violation& violation) noexcept {
+    if (t_inContractViolation) {
+        if (!violation.terminating) {
+            return;
+        }
+        detail::FixedText<1024> message;
+        message.append(kindName(violation.kind)).append(" violated (re-entrant): ").append(violation.expression);
+        detail::FixedText<1200> line;
+        line.append("FrostIDE ").append(message.view()).append("\n");
+        detail::writeToStderr(line.view());
+        fatal(FatalReason::ContractViolation, message.view());
+    }
+    t_inContractViolation = true;
     // The log record carries the stack as module+offset lines (cpptrace), so an observed
     // violation, which writes no crash report, can still be located offline.
     if (log::enabled(log::Level::Critical)) {
@@ -139,6 +152,7 @@ void contractViolationHandler(const contracts::Violation& violation) noexcept {
                       detail::describeStack(1));
     }
     if (!violation.terminating) {
+        t_inContractViolation = false;
         return;
     }
     detail::FixedText<1024> message;

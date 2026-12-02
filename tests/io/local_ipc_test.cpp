@@ -8,9 +8,11 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <thread>
@@ -25,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -132,20 +135,57 @@ void rawClose(Raw raw) { CloseHandle(raw); }
 #else
 using Raw = int;
 Raw invalidRaw() { return -1; }
+std::string expectedPosixIpcDir() {
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg != nullptr && xdg[0] == '/') {
+        std::string base(xdg);
+        while (base.size() > 1 && base.back() == '/')
+            base.pop_back();
+        struct stat st{};
+        if (lstat(base.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0)
+            return base + "/frostide-ipc";
+    }
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+        std::string base(home);
+        while (base.size() > 1 && base.back() == '/')
+            base.pop_back();
+        return base + "/.cache/frostide/ipc";
+    }
+    return {};
+}
 Raw rawConnect(const std::string& id) {
-    const std::string directory = "/tmp/frostide-ipc-" + std::to_string(geteuid());
+    const std::string directory = expectedPosixIpcDir();
+    EXPECT_FALSE(directory.empty());
+    EXPECT_FALSE(directory.starts_with("/tmp/frostide-ipc-"));
     struct stat status{};
     EXPECT_EQ(lstat(directory.c_str(), &status), 0);
     EXPECT_EQ(status.st_uid, geteuid());
     EXPECT_EQ(status.st_mode & 077, 0U);
-    const std::string path = directory + "/" + id;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
+    int dirFd = -1;
+    std::string path = directory + "/" + id;
+    if (path.size() >= sizeof(sockaddr_un::sun_path)) {
+        dirFd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dirFd < 0)
+            return invalidRaw();
+        path = "/proc/self/fd/" + std::to_string(dirFd) + "/" + id;
+    }
+    if (path.size() >= sizeof(sockaddr_un::sun_path)) {
+        if (dirFd >= 0)
+            close(dirFd);
         return invalidRaw();
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (dirFd >= 0)
+            close(dirFd);
+        return invalidRaw();
+    }
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path.data(), path.size());
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    const int connected = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (dirFd >= 0)
+        close(dirFd);
+    if (connected != 0) {
         close(fd);
         return invalidRaw();
     }
@@ -262,4 +302,40 @@ TEST(LocalIpc, MissingOwnerIsBoundedAndKeysAreValidated) {
     EXPECT_EQ(result.error().code(), frost::ErrorCode::Timeout);
     EXPECT_LT(std::chrono::steady_clock::now() - begin, 2s);
 }
+#ifndef _WIN32
+TEST(LocalIpc, LongRuntimeDirectoryRoundTripsWithoutSunPathOverflow) {
+    const char* prevXdg = std::getenv("XDG_RUNTIME_DIR");
+    const std::string savedXdg = prevXdg ? std::string(prevXdg) : std::string();
+    const bool hadXdg = prevXdg != nullptr;
+    struct RestoreEnv {
+        bool had;
+        std::string value;
+        ~RestoreEnv() {
+            if (had)
+                setenv("XDG_RUNTIME_DIR", value.c_str(), 1);
+            else
+                unsetenv("XDG_RUNTIME_DIR");
+        }
+    } restore{hadXdg, savedXdg};
+
+    const std::string longBase = "/tmp/frost-ipc-long-" + std::string(60, 'a');
+    ASSERT_TRUE(mkdir(longBase.c_str(), 0700) == 0 || errno == EEXIST);
+    ASSERT_EQ(chmod(longBase.c_str(), 0700), 0);
+    ASSERT_EQ(setenv("XDG_RUNTIME_DIR", longBase.c_str(), 1), 0);
+
+    const std::string id = key();
+    ASSERT_GE((longBase + "/frostide-ipc/" + id).size(), sizeof(sockaddr_un::sun_path));
+    auto owner = frost::io::LocalIpcOwner::claim(id);
+    ASSERT_TRUE(owner.has_value()) << owner.error().describe();
+    ASSERT_TRUE((*owner)->start([](const std::string& value) -> frost::Result<std::string> { return "ok:" + value; }));
+    auto reply = frost::io::requestLocalIpc(id, "ping", 3s);
+    ASSERT_TRUE(reply.has_value()) << reply.error().describe();
+    EXPECT_EQ(*reply, "ok:ping");
+    owner->reset();
+
+    (void)unlink((longBase + "/frostide-ipc/" + id + ".lock").c_str());
+    (void)rmdir((longBase + "/frostide-ipc").c_str());
+    (void)rmdir(longBase.c_str());
+}
+#endif
 } // namespace

@@ -7,6 +7,7 @@
 #include "frost/ui/workbench/workbench.hpp"
 
 #include "engine_integration_internal.hpp"
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QRegularExpression>
 
@@ -302,10 +303,11 @@ void EngineIntegration::Impl::openLocation(std::string file, int line, int colum
         if (!retainEngineProjectIdentity(*fs, expectedRoot, originalKey, admission))
             return;
         auto path = sourcePath(*fs, originalPhysicalRoot, file);
-        if (!self)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            self.data(),
+            app,
             [self, currentEpoch, expectedRoot, revision, path = std::move(path), line, column] {
                 if (!self || !self->m_impl->admitted(currentEpoch, expectedRoot, revision))
                     return;

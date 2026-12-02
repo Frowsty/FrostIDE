@@ -675,9 +675,12 @@ bool Workbench::closeForOpen() {
     if (!hasProject()) {
         return true;
     }
+    if (property("_frostClosingProject").toBool()) {
+        return false;
+    }
     // Check the services themselves: the controller's queued state can lag a newly started build.
     // Keep the current project and its tabs intact until the user stops the build or run.
-    if (anyDebugSessionActive() ||
+    if (m_remoteBuildActive || anyDebugSessionActive() ||
         (m_solution && (m_buildService->state() != build::BuildState::Idle || !m_runService->activeRuns().empty())) ||
         (m_cmake && (m_cmake->service().state() != build::BuildState::Idle || m_cmake->running())) ||
         (m_standalone && m_standalone->state() != build::BuildState::Idle) ||
@@ -686,29 +689,34 @@ bool Workbench::closeForOpen() {
                ui::NotificationKind::Warning);
         return false;
     }
+    struct ClosingProjectGuard {
+        QPointer<Workbench> wb;
+        explicit ClosingProjectGuard(Workbench* w) : wb(w) { wb->setProperty("_frostClosingProject", true); }
+        ~ClosingProjectGuard() {
+            if (wb)
+                wb->setProperty("_frostClosingProject", false);
+        }
+    } closingGuard(this);
     // A save-failure prompt can run a nested event loop, so cancel a queued rerun before
     // closing any tab. A cancelled close also leaves that rerun cancelled.
     if (m_debug)
         m_debug->cancelRerun();
     // Stop background operations before closing project documents.
     cancelFind();
-    if (m_git)
-        m_git->closeProject();
-    // The session is saved and every tab saved and closed; a refusal keeps everything open.
+    // The session is saved and every tab saved and closed; a refusal keeps everything open
+    // (including Git, which stays intact until tab close succeeds).
     if (m_nav) {
         if (!m_nav->closeProject()) {
-            if (m_git)
-                m_git->openProject(m_projectRoot);
             return false;
         }
     } else if (m_window) {
         m_window->tabs().closeAll();
         if (m_window->tabs().totalCount() > 0) {
-            if (m_git)
-                m_git->openProject(m_projectRoot);
             return false;
         }
     }
+    if (m_git)
+        m_git->closeProject();
     m_closingSolution = true;
     m_cppRenameStop.request_stop();
     ++m_cppRenameGeneration;

@@ -163,5 +163,53 @@ TEST(EngineConsole, ClearOnPlayUsesOnlyDeliveredRisingEdgesAndAcceptsQueuedDestr
     test::runPostedEvents(); // The QObject-scoped queued display refresh cannot touch a dead console.
 }
 
+TEST(EngineConsole, IncrementalAppendFiltersAndCollapsesDuplicatesWithoutFullRescan) {
+    EngineConsole console;
+    console.setCollapseDuplicates(true);
+    console.searchField()->setText(QStringLiteral("keep"));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("drop this"))));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("keep me"))));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("keep me"))));
+    ASSERT_EQ(console.view()->topLevelItemCount(), 3);
+    EXPECT_TRUE(console.view()->topLevelItem(0)->isHidden());
+    EXPECT_FALSE(console.view()->topLevelItem(1)->isHidden());
+    EXPECT_TRUE(console.view()->topLevelItem(2)->isHidden());
+    EXPECT_TRUE(console.view()->topLevelItem(1)->text(3).contains(QStringLiteral("(x2)")));
+}
+
+TEST(EngineConsole, EvictingCollapsedHeadPromotesNextDuplicateAndNonMatchBreaksRun) {
+    EngineConsole console(nullptr, 3);
+    console.setCollapseDuplicates(true);
+    EXPECT_TRUE(console.append(entry(QStringLiteral("dup"))));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("dup"))));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("dup"))));
+    ASSERT_EQ(console.view()->topLevelItemCount(), 3);
+    EXPECT_FALSE(console.view()->topLevelItem(0)->isHidden());
+    EXPECT_TRUE(console.view()->topLevelItem(0)->text(3).contains(QStringLiteral("(x3)")));
+    EXPECT_TRUE(console.view()->topLevelItem(1)->isHidden());
+    EXPECT_TRUE(console.view()->topLevelItem(2)->isHidden());
+
+    // Appending a 4th item evicts the visible head of the collapsed run; the next duplicate must be promoted.
+    EXPECT_TRUE(console.append(entry(QStringLiteral("tail"))));
+    ASSERT_EQ(console.retainedEntries(), 3U);
+    ASSERT_EQ(console.view()->topLevelItemCount(), 3);
+    EXPECT_FALSE(console.view()->topLevelItem(0)->isHidden());
+    EXPECT_TRUE(console.view()->topLevelItem(0)->text(3).contains(QStringLiteral("(x2)")));
+    EXPECT_TRUE(console.view()->topLevelItem(1)->isHidden());
+    EXPECT_FALSE(console.view()->topLevelItem(2)->isHidden());
+
+    // A non-matching entry breaks a collapse run (matching full updateFilters()).
+    console.clear();
+    console.searchField()->setText(QStringLiteral("keep"));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("keep"))));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("skip"))));
+    EXPECT_TRUE(console.append(entry(QStringLiteral("keep"))));
+    ASSERT_EQ(console.view()->topLevelItemCount(), 3);
+    EXPECT_FALSE(console.view()->topLevelItem(0)->isHidden());
+    EXPECT_TRUE(console.view()->topLevelItem(1)->isHidden());
+    EXPECT_FALSE(console.view()->topLevelItem(2)->isHidden());
+    EXPECT_FALSE(console.view()->topLevelItem(0)->text(3).contains(QStringLiteral("(x2)")));
+}
+
 } // namespace
 } // namespace frost::ui

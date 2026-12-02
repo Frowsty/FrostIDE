@@ -131,6 +131,21 @@ TEST(RunConsole, ShowsTintedOutputAndTheExitCode) {
     EXPECT_TRUE(console.text().isEmpty()) << "a new run starts with an empty console";
 }
 
+TEST(RunConsole, CoalescesRapidOutputChunksAndPreservesOrdering) {
+    RunConsole console;
+    console.beginRun(QStringLiteral("NoisyApp"));
+    int edits = 0;
+    QObject::connect(console.output()->document(), &QTextDocument::contentsChange, &console,
+                     [&edits](int, int, int) { ++edits; });
+    for (int i = 0; i < 100; ++i) {
+        console.appendOutput(build::RunOutputKind::Stdout, "line\n");
+    }
+    EXPECT_EQ(edits, 0);
+    QCoreApplication::processEvents();
+    EXPECT_EQ(edits, 1);
+    EXPECT_EQ(console.text().count(QStringLiteral("line\n")), 100);
+}
+
 // The build side for the controller tests: finishes builds when the test says so.
 class FakeBuilder final : public build::IRunBuilder {
 public:

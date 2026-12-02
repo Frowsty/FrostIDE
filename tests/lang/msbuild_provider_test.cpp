@@ -160,6 +160,75 @@ TEST(MsBuildEvaluation, MapsEvaluatedMetadataToClangClFlags) {
     EXPECT_FALSE(has(commands[1].arguments, "/std:c++14"));
 }
 
+TEST(MsBuildEvaluation, PreservesMacroQuotesAndMapsArm64EcStd23PreviewRttiOpenMpAndDroppedOperands) {
+    if (!kWindows) {
+        GTEST_SKIP() << "the canned evaluation uses Windows paths";
+    }
+    constexpr std::string_view kExtra = R"({
+      "Properties": {"Platform": "ARM64EC"},
+      "Items": {
+        "ClCompile": [
+          {
+            "Identity": "src\\app.cpp",
+            "FullPath": "C:\\p\\src\\app.cpp",
+            "LanguageStandard": "stdcpp23preview",
+            "RuntimeTypeInfo": "false",
+            "OpenMPSupport": "true",
+            "AdditionalOptions": "/DVERSION=\\\"1.2.3\\\" /sourceDependencies deps.json /ifcOutput out\\ifc /Fp pch.pch /Zc:__cplusplus"
+          }
+        ]
+      }
+    })";
+    const auto evaluation = frost::lang::parseMsBuildEvaluation(kExtra).value();
+    const auto commands = frost::lang::commandsFromEvaluation(evaluation, "C:\\p", "Release", "ARM64EC");
+    ASSERT_EQ(commands.size(), 1U);
+    const auto& args = commands[0].arguments;
+    EXPECT_TRUE(has(args, "--target=arm64ec-pc-windows-msvc"));
+    EXPECT_TRUE(has(args, "/std:c++latest"));
+    EXPECT_TRUE(has(args, "/GR-"));
+    EXPECT_TRUE(has(args, "/openmp"));
+    EXPECT_TRUE(has(args, R"(/DVERSION="1.2.3")"));
+    EXPECT_TRUE(has(args, "/Zc:__cplusplus"));
+    EXPECT_FALSE(has(args, "/sourceDependencies"));
+    EXPECT_FALSE(has(args, "deps.json"));
+    EXPECT_FALSE(has(args, "/ifcOutput"));
+    EXPECT_FALSE(has(args, R"(out\ifc)"));
+    EXPECT_FALSE(has(args, "/Fp"));
+    EXPECT_FALSE(has(args, "pch.pch"));
+}
+
+TEST(MsBuildProvider, InvokesOnFinalDatabaseCallbackWhenFullEvaluationCompletes) {
+    if (!kWindows) {
+        GTEST_SKIP() << "MSBuild evaluation runs on Windows only";
+    }
+    auto model = frost::project::SolutionModel::load(frost::io::realFileSystem(),
+                                                     fixture("../../project/fixtures/sdk_solution/SdkApp.sln"));
+    ASSERT_TRUE(model);
+    auto shared = std::make_shared<const frost::project::SolutionModel>(std::move(*model));
+    frost::io::ScriptedProcessLauncher launcher;
+    launcher.expect({.stdoutBytes = std::string(kEvaluation)});
+    launcher.expect({.stdoutBytes = std::string(kEvaluation)});
+    frost::io::MemFs fs(frost::systemClock());
+    int firstCalls = 0;
+    int finalCalls = 0;
+    std::string finalFile;
+    frost::lang::MsBuildProviderOptions options;
+    options.msbuildPath = "C:\\VS\\MSBuild.exe";
+    options.configuration = "Debug|x64";
+    options.trusted = [] { return true; };
+    options.onFirstDatabase = [&](const frost::lang::CompileCommandsLocation&) { ++firstCalls; };
+    options.onFinalDatabase = [&](const frost::lang::CompileCommandsLocation& loc) {
+        ++finalCalls;
+        finalFile = loc.file;
+    };
+    frost::lang::MsBuildCompileCommandsProvider provider(launcher, fs, shared, "C:\\cache", options);
+    auto located = provider.locate();
+    ASSERT_TRUE(located && located->has_value()) << (located ? "" : located.error().describe());
+    EXPECT_EQ(firstCalls, 1);
+    EXPECT_EQ(finalCalls, 1);
+    EXPECT_EQ(finalFile, (**located).file);
+}
+
 TEST(MsBuildEvaluation, ReadsTheImportsOfAPreprocessedProject) {
     constexpr std::string_view kPreprocessed = R"(<?xml version="1.0" encoding="utf-8"?>
 <!--

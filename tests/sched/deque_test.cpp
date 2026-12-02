@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -252,6 +253,18 @@ TEST(ChaseLevDeque, ConcurrentOwnerAndThievesTakeEachElementOnce) {
         wrong += taken[static_cast<std::size_t>(i)].load() == 1 ? 0 : 1;
     }
     EXPECT_EQ(wrong, 0);
+}
+
+TEST(ChaseLevDeque, NormalizedCapacityClampsWithoutSignedOverflow) {
+    using Deque = ChaseLevDeque<int>;
+    EXPECT_EQ(Deque::normalizedCapacity(0), 2U);
+    EXPECT_EQ(Deque::normalizedCapacity(1), 2U);
+    EXPECT_EQ(Deque::normalizedCapacity(2), 2U);
+    EXPECT_EQ(Deque::normalizedCapacity(3), 4U);
+    EXPECT_EQ(Deque::normalizedCapacity(64), 64U);
+    EXPECT_EQ(Deque::normalizedCapacity(Deque::kMaxCapacity), Deque::kMaxCapacity);
+    EXPECT_EQ(Deque::normalizedCapacity(Deque::kMaxCapacity + 1), Deque::kMaxCapacity);
+    EXPECT_EQ(Deque::normalizedCapacity(std::numeric_limits<std::size_t>::max()), Deque::kMaxCapacity);
 }
 
 } // namespace

@@ -19,7 +19,8 @@ frost_add_test(clang_spike_tests
 target_include_directories(clang_spike_tests PRIVATE ${FROST_SOURCE_DIR}/tests)
 target_compile_definitions(clang_spike_tests PRIVATE
     FROST_CLANG_BINARY="$<TARGET_FILE:frost-clang>"
-    FROST_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
+    FROST_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+    $<$<CONFIG:Debug>:FROST_CLANG_PLAN_TESTS=1>)
 add_dependencies(clang_spike_tests frost-clang)
 
 # FEC-13 keeps semantic registration extraction read-only and checks identities against real ASTs.
@@ -42,7 +43,8 @@ frost_add_test(local_rename_plan_tests
 target_include_directories(local_rename_plan_tests PRIVATE ${FROST_SOURCE_DIR}/tests)
 target_compile_definitions(local_rename_plan_tests PRIVATE
     FROST_CLANG_BINARY="$<TARGET_FILE:frost-clang>"
-    FROST_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
+    FROST_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+    $<$<CONFIG:Debug>:FROST_CLANG_PLAN_TESTS=1>)
 if(WIN32)
     target_compile_definitions(local_rename_plan_tests PRIVATE
         FROST_TEST_VCTOOLS_DIR="${FROST_VCTOOLS_DIR}"

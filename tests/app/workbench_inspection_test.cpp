@@ -10,6 +10,7 @@
 #include "frost/lang/clangd.hpp"
 #include "frost/lang/compile_commands.hpp"
 #include "frost/lang/inspection.hpp"
+#include "frost/lang/uri.hpp"
 #include "frost/rpc/json.hpp"
 #include "frost/settings/keys.hpp"
 #include "frost/ui/shell/notifications.hpp"
@@ -400,6 +401,141 @@ TEST(WorkbenchInspection, ExportedScopeFixPreviewRefusesStaleHeaderThenAppliesAn
     ASSERT_TRUE(undone) << undone.error().describe();
     EXPECT_EQ(rig.view()->editor().document().text().text(), before);
     EXPECT_EQ(dir.read("src/header.hpp"), "// external change\n" + headerBefore);
+}
+
+TEST(WorkbenchInspection, NativeAnalyzerOverlaysFilterToDirtyInRootCppWithinEightMiBBudget) {
+    frost::test::disableCrashDialogs();
+    auto& fs = fio::realFileSystem();
+    WorkDir dir("analyzer-overlay-filter");
+    WorkDir externalDir("analyzer-overlay-external");
+    dir.write("src/dirty.cpp", "int dirty() { return 1; }\n");
+    dir.write("src/clean.cpp", "int clean() { return 2; }\n");
+    dir.write("src/notes.txt", "plain text\n");
+    dir.write("src/huge.cpp", "int huge() { return 3; }\n");
+    externalDir.write("ext.hpp", "inline int extVal = 4;\n");
+
+    const std::string dirtyPath = dir.join("src/dirty.cpp");
+    const std::string cleanPath = dir.join("src/clean.cpp");
+    const std::string notesPath = dir.join("src/notes.txt");
+    const std::string hugePath = dir.join("src/huge.cpp");
+    const std::string extPath = externalDir.join("ext.hpp");
+    const std::string fakeAnalyzer = dir.join("fake-analyzer.exe");
+    dir.write("fake-analyzer.exe", "stub");
+
+    const auto compiler = fio::normalizePath(FROST_TEST_CXX_COMPILER).value();
+    std::vector<std::string> args = {compiler};
+#ifdef _WIN32
+    args.insert(args.end(), {"/std:c++20", "/c", dirtyPath});
+#else
+    args.insert(args.end(), {"-std=c++20", "-c", dirtyPath});
+#endif
+    frost::test::appendPinnedCompilerArguments(args);
+    ASSERT_TRUE(fl::writeCompileCommands(fs, dir.join("build"),
+                                         std::vector<fl::CompileCommand>{{dir.path(), dirtyPath, args}}));
+
+    class CapturingAnalyzerLauncher final : public fio::IProcessLauncher {
+    public:
+        explicit CapturingAnalyzerLauncher(std::string targetExe) : m_targetExe(std::move(targetExe)) {}
+        frost::Result<std::unique_ptr<fio::IProcess>> launch(const fio::ProcessSpec& spec) override {
+            if (fl::documentKey(spec.executable) == fl::documentKey(m_targetExe)) {
+                struct CaptureProcess final : fio::IProcess {
+                    std::shared_ptr<std::mutex> mutex;
+                    std::shared_ptr<std::string> captured;
+                    std::shared_ptr<std::atomic<bool>> seen;
+                    fio::ProcessId pid() const noexcept override { return 9999; }
+                    frost::Result<void> writeStdin(std::string_view bytes) override {
+                        std::lock_guard lock(*mutex);
+                        captured->append(bytes.data(), bytes.size());
+                        return {};
+                    }
+                    void closeStdin() noexcept override {}
+                    frost::Result<std::size_t> readStdout(std::span<char>) override { return std::size_t{0}; }
+                    frost::Result<std::size_t> readStderr(std::span<char>) override { return std::size_t{0}; }
+                    frost::Result<fio::ExitStatus> wait(std::optional<frost::IClock::Duration>) override {
+                        return fio::ExitStatus{1, 0};
+                    }
+                    frost::Result<void> terminate() override { return {}; }
+                    frost::Result<fio::ProcessResult> communicate(std::string_view stdinData,
+                                                                  frost::IClock::Duration) override {
+                        {
+                            std::lock_guard lock(*mutex);
+                            *captured = std::string(stdinData);
+                        }
+                        seen->store(true);
+                        return fio::ProcessResult{1, 0, {}, "captured"};
+                    }
+                };
+                auto proc = std::make_unique<CaptureProcess>();
+                proc->mutex = m_mutex;
+                proc->captured = m_stdin;
+                proc->seen = m_seen;
+                return proc;
+            }
+            return fio::realProcessLauncher().launch(spec);
+        }
+        frost::Result<std::unique_ptr<fio::IAsyncProcess>> launchAsync(const fio::ProcessSpec& spec,
+                                                                       const fio::AsyncContext& context) override {
+            return fio::realProcessLauncher().launchAsync(spec, context);
+        }
+        bool seen() const { return m_seen->load(); }
+        std::string stdinBytes() const {
+            std::lock_guard lock(*m_mutex);
+            return *m_stdin;
+        }
+
+    private:
+        std::string m_targetExe;
+        std::shared_ptr<std::mutex> m_mutex = std::make_shared<std::mutex>();
+        std::shared_ptr<std::string> m_stdin = std::make_shared<std::string>();
+        std::shared_ptr<std::atomic<bool>> m_seen = std::make_shared<std::atomic<bool>>(false);
+    };
+
+    CapturingAnalyzerLauncher launcher(fakeAnalyzer);
+    frost::app::test::RigOptions options;
+    options.launcher = &launcher;
+    options.workbench.clangd = true;
+    options.workbench.clangdJobs = 1;
+    WorkbenchRig rig(dir, options);
+    ASSERT_TRUE(rig.trust->trust(dir.path()));
+    ASSERT_TRUE(
+        rig.settings->set(frost::settings::Scope::Application, frost::settings::key::cppAnalyzerEnabled, false));
+    ASSERT_TRUE(rig.settings->set(frost::settings::Scope::Application, frost::settings::key::analysisPowerSave, true));
+    ASSERT_TRUE(rig.settings->set(frost::settings::Scope::Application, frost::settings::key::toolsFrostAnalyzerPath,
+                                  fakeAnalyzer));
+    rig.show();
+    ASSERT_TRUE(rig.workbench->openPath(dir.path()));
+    ASSERT_TRUE(rig.workbench->openPath(cleanPath));
+    ASSERT_TRUE(rig.workbench->openPath(notesPath));
+    ASSERT_TRUE(rig.workbench->openPath(extPath));
+    ASSERT_TRUE(rig.workbench->openPath(hugePath));
+    ASSERT_TRUE(rig.workbench->openPath(dirtyPath));
+    ASSERT_TRUE(waitFor(
+        [&] { return rig.workbench->clangd() && rig.workbench->clangd()->compileCommands().has_value(); }, 60s));
+
+    const auto makeDirty = [&](const std::string& filePath, std::string_view insertText) {
+        auto* view = rig.workbench->editors().find(filePath);
+        ASSERT_NE(view, nullptr) << filePath;
+        ASSERT_TRUE(view->editor().pasteText(insertText));
+        ASSERT_TRUE(view->document().dirty());
+    };
+    makeDirty(dirtyPath, "// dirty cpp\n");
+    makeDirty(notesPath, "dirty txt\n");
+    makeDirty(extPath, "// dirty external\n");
+    makeDirty(hugePath, "// " + std::string(8U * 1024U * 1024U + 128U, 'x') + "\n");
+
+    QCoreApplication::sendPostedEvents(rig.workbench.get(), QEvent::MetaCall);
+    const auto action = rig.workbench->registry().find("code.inspectNativeCpp");
+    ASSERT_TRUE(action);
+    EXPECT_EQ(rig.workbench->registry().tryInvoke(*action, {}), frost::input::InvokeResult::Ran);
+    ASSERT_TRUE(waitFor([&] { return launcher.seen(); }, 30s));
+
+    const auto parsed = frost::rpc::parseJson(launcher.stdinBytes());
+    ASSERT_TRUE(parsed.has_value()) << launcher.stdinBytes();
+    const auto* overlays = parsed->find("overlays");
+    ASSERT_NE(overlays, nullptr);
+    ASSERT_TRUE(overlays->isArray());
+    ASSERT_EQ(overlays->items().size(), 1U) << overlays->dump();
+    EXPECT_EQ(fl::documentKey(overlays->items()[0].stringAt("path")), fl::documentKey(dirtyPath));
 }
 
 } // namespace

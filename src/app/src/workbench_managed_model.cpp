@@ -269,6 +269,12 @@ Result<void> Workbench::configureManagedProject(build::ManagedProjectRequest req
         loadRunConfigurations();
         emit managedProjectChanged();
     };
+    std::erase_if(m_managedModelTasks, [](auto& task) {
+        if (!task.ready())
+            return false;
+        task.join();
+        return true;
+    });
     m_managedModelTasks.push_back(m_pool->spawn(
         sched::Lane::Background, evaluateManaged(job, &m_services.fs, &m_services.launcher, &m_services.trust, root,
                                                  revision, std::move(request), std::move(completed))));

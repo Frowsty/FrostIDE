@@ -280,7 +280,8 @@ int runComputation() {
     rewriteSpec.executable = frostClangPath();
     rewriteSpec.workingDirectory = scratch.path();
     rewriteSpec.arguments = {
-        "--rewrite-symbol", "computeLegacyMetric", "calculateModernMetric", sourcePath, "--", "-std=c++20",
+        "--rewrite-symbol", "computeLegacyMetric", "calculateModernMetric", "--in-place", sourcePath, "--",
+        "-std=c++20",
     };
 
     auto rewriteResult = frost::io::runToCompletion(frost::io::realProcessLauncher(), rewriteSpec, "", kProcessTimeout);
@@ -314,7 +315,33 @@ TEST(ClangSpike, SharedSemanticAdmissionStripsOutputsAndRejectsFrontendPlugins) 
     spec.arguments = {"--check-semantic-command"};
     auto checked = frost::io::runToCompletion(frost::io::realProcessLauncher(), spec, "", kProcessTimeout);
     ASSERT_TRUE(checked);
+#ifdef FROST_CLANG_PLAN_TESTS
     EXPECT_EQ(checked->exitCode, 0) << checked->stdoutBytes << checked->stderrBytes;
+#else
+    EXPECT_NE(checked->exitCode, 0) << "Test-only --check-semantic-command must be disabled in non-Debug builds";
+#endif
+}
+TEST(ClangSpike, LibToolingDryRunLeavesDiskUntouchedWithoutInPlace) {
+    frost::test::ScratchDir scratch("clang-rewrite-dryrun");
+    ASSERT_FALSE(scratch.path().empty());
+
+    const std::string sourcePath = scratch.join("dryrun.cpp");
+    constexpr std::string_view kSource = "int legacyFn() { return 1; }\nint main() { return legacyFn(); }\n";
+    ASSERT_TRUE(frost::io::realFileSystem().writeFileAtomic(sourcePath, kSource).has_value());
+
+    frost::io::ProcessSpec spec;
+    spec.executable = frostClangPath();
+    spec.workingDirectory = scratch.path();
+    spec.arguments = {"--rewrite-symbol", "legacyFn", "modernFn", sourcePath, "--", "-std=c++20"};
+
+    auto res = frost::io::runToCompletion(frost::io::realProcessLauncher(), spec, "", kProcessTimeout);
+    ASSERT_TRUE(res.has_value()) << res.error().describe();
+    ASSERT_EQ(res->exitCode, 0) << "stderr:\n" << res->stderrBytes;
+    EXPECT_NE(res->stdoutBytes.find("int modernFn()"), std::string::npos);
+
+    auto diskBytes = frost::io::realFileSystem().readFile(sourcePath);
+    ASSERT_TRUE(diskBytes.has_value());
+    EXPECT_EQ(*diskBytes, kSource);
 }
 TEST(ClangSpike, LibToolingRewritesClassTypeAndMembersAndCompiles) {
     frost::test::ScratchDir scratch("clang-rewrite-type");
@@ -352,7 +379,7 @@ int useCounter(const LegacyCounter& counter) {
         spec.executable = frostClangPath();
         spec.workingDirectory = scratch.path();
         spec.arguments = {
-            "--rewrite-symbol", "LegacyCounter", "ModernCounter", sourcePath, "--", "-std=c++20",
+            "--rewrite-symbol", "LegacyCounter", "ModernCounter", "--in-place", sourcePath, "--", "-std=c++20",
         };
         auto res = frost::io::runToCompletion(frost::io::realProcessLauncher(), spec, "", kProcessTimeout);
         ASSERT_TRUE(res.has_value()) << res.error().describe();
@@ -365,7 +392,7 @@ int useCounter(const LegacyCounter& counter) {
         spec.executable = frostClangPath();
         spec.workingDirectory = scratch.path();
         spec.arguments = {
-            "--rewrite-symbol", "legacyValue", "modernValue", sourcePath, "--", "-std=c++20",
+            "--rewrite-symbol", "legacyValue", "modernValue", "--in-place", sourcePath, "--", "-std=c++20",
         };
         auto res = frost::io::runToCompletion(frost::io::realProcessLauncher(), spec, "", kProcessTimeout);
         ASSERT_TRUE(res.has_value()) << res.error().describe();

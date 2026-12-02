@@ -83,6 +83,18 @@ TEST(Notifications, BalloonsExpireUnlessSticky) {
     EXPECT_TRUE(frost::ui::test::waitFor([&center] { return center.balloons().size() == 1U; }));
 }
 
+TEST(Notifications, VisibleBalloonsAreCappedWhileLogRetainsAll) {
+    QWidget host;
+    host.resize(800, 600);
+    NotificationCenter center;
+    center.setBalloonHost(&host);
+    for (int i = 0; i < 10; ++i) {
+        center.notify(Notification{QStringLiteral("Error %1").arg(i), {}, NotificationKind::Error, std::nullopt, {}});
+    }
+    EXPECT_LE(center.balloons().size(), 5U);
+    EXPECT_EQ(center.log().size(), 10U);
+}
+
 TEST(Notifications, ActionsRunAndDismiss) {
     QWidget host;
     host.resize(800, 600);

@@ -199,12 +199,13 @@ if ($QtSourceArchive) {
 # The bundled tools must all be there (FND-13): a stage without one would ship a feature that
 # cannot work, so a missing tool fails here, before the destination is touched.
 $bundle = $Config -ne 'Debug' -or $BundleTools
+$llvmMajor = ($lock.windows.llvm.version -split '\.')[0]
 $llvmRel = "llvm-$($lock.windows.llvm.version)"
 $clangdSource = Join-Path $SdkRoot "$llvmRel\bin\clangd.exe"
 $clangTidySource = Join-Path $SdkRoot "$llvmRel\bin\clang-tidy.exe"
 $scanDepsSource = Join-Path $SdkRoot "$llvmRel\bin\clang-scan-deps.exe"
 $coverageTools = @('llvm-cov.exe', 'llvm-profdata.exe', 'llvm-readobj.exe')
-$clangLibSource = Join-Path $SdkRoot "$llvmRel\lib\clang"
+$clangIncludeSource = Join-Path $SdkRoot "$llvmRel\lib\clang\$llvmMajor\include"
 $lldbRel = "lldb-$($lock.windows.lldb.version)"
 $lldbSourceDir = Join-Path $SdkRoot "$lldbRel\bin"
 $lldbFiles = @('lldb-dap.exe', 'liblldb.dll', 'lldb-argdumper.exe')
@@ -222,8 +223,8 @@ if ($bundle) {
     }
     if (-not (Test-Path -LiteralPath $clangdSource -PathType Leaf)) { Fail "missing bundled clangd: $clangdSource" }
     if (-not (Test-Path -LiteralPath $clangTidySource -PathType Leaf)) { Fail "missing bundled clang-tidy: $clangTidySource" }
-    if (-not (Test-Path -LiteralPath $clangLibSource -PathType Container)) {
-        Fail "missing bundled clangd resource directory: $clangLibSource"
+    if (-not (Test-Path -LiteralPath $clangIncludeSource -PathType Container)) {
+        Fail "missing bundled clangd resource directory: $clangIncludeSource"
     }
     foreach ($lldbFile in $lldbFiles) {
         $path = Join-Path $lldbSourceDir $lldbFile
@@ -241,13 +242,20 @@ if ($bundle) {
 
 # The symbol archive goes next to the stage (FND-13), written by tools/symbolize.py.
 $symbolArchive = $Destination.TrimEnd('\', '/') + '-symbols.zip'
+$requiredSymbolImages = @(
+    'frost.exe', 'frost_app.dll', 'frost-clang.exe', 'frost-analyzer.exe',
+    'frost-dbgeng-dap.exe', 'frost-update-apply.exe', 'frostide-mcp.exe',
+    'frost-snapshot-validator.exe', 'frost_held_read.exe'
+)
+$requireSymbolArgs = @()
+foreach ($image in $requiredSymbolImages) { $requireSymbolArgs += @('--require', $image) }
 
 # The PDB identities, before the destination is touched: the staged IDE images are
 # copies of the build tree's, so a stale or missing PDB fails here (step 7 writes the archive).
 $previous = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 $out = & $Python -I (Join-Path $PSScriptRoot 'symbolize.py') archive --stage $binDir --pdb-dir $binDir `
-    --check --require frost.exe --require frost_app.dll --require frost-dbgeng-dap.exe --require frost-update-apply.exe 2>&1
+    --check @requireSymbolArgs 2>&1
 $code = $LASTEXITCODE
 $ErrorActionPreference = $previous
 if ($code -ne 0) {
@@ -309,7 +317,7 @@ foreach ($name in @('ProjectHostVsProbe.exe', 'ProjectHostVsProbe.exe.config')) 
     if ($sourceHash -ne $stagedHash) { Fail "the staged ProjectHost $name differs from the build output" }
 }
 if ($Config -ne 'Release') {
-    foreach ($name in @('frost.pdb', 'frost_app.pdb', 'frost-dbgeng-dap.pdb', 'frost-update-apply.pdb')) {
+    foreach ($name in @('frost.pdb', 'frost_app.pdb', 'frost-clang.pdb', 'frost-analyzer.pdb', 'frost-dbgeng-dap.pdb', 'frost-update-apply.pdb', 'frostide-mcp.pdb', 'frost-snapshot-validator.pdb', 'frost_held_read.pdb')) {
         $pdb = Join-Path $binDir $name
         if (Test-Path -LiteralPath $pdb) { Copy-Item -LiteralPath $pdb -Destination $Destination }
     }
@@ -329,9 +337,11 @@ if ($bundle) {
     Copy-Item -LiteralPath $clangTidySource -Destination $llvmBinDest -Force
     Copy-Item -LiteralPath $scanDepsSource -Destination $llvmBinDest -Force
     foreach ($tool in $coverageTools) { Copy-Item -LiteralPath (Join-Path $SdkRoot "$llvmRel\bin\$tool") -Destination $llvmBinDest -Force }
-    $llvmLibDest = Join-Path $Destination "$llvmRel\lib"
-    New-Item -ItemType Directory -Force -Path $llvmLibDest | Out-Null
-    Copy-Item -LiteralPath $clangLibSource -Destination $llvmLibDest -Recurse -Force
+    # Stage only the Clang builtin headers (lib/clang/<major>/include), omitting unused compiler-rt
+    # static archives from lib/clang/<major>/lib (ASan runtime DLL staging is handled separately above).
+    $clangResourceDest = Join-Path $Destination "$llvmRel\lib\clang\$llvmMajor"
+    New-Item -ItemType Directory -Force -Path $clangResourceDest | Out-Null
+    Copy-Item -LiteralPath $clangIncludeSource -Destination $clangResourceDest -Recurse -Force
     $lldbBinDest = Join-Path $Destination "$lldbRel\bin"
     New-Item -ItemType Directory -Force -Path $lldbBinDest | Out-Null
     foreach ($lldbFile in $lldbFiles) {
@@ -396,7 +406,7 @@ if ($bundle) { Copy-Item -LiteralPath (Join-Path $lualsDest 'LICENSE') -Destinat
 
 # 6. The checks.
 $plugin = if ($Config -eq 'Debug') { 'platforms\qwindowsd.dll' } else { 'platforms\qwindows.dll' }
-foreach ($name in @('frost.exe', 'frost_app.dll', 'frost-dbgeng-dap.exe', 'frost-update-apply.exe', 'crashpad_handler.exe', 'frostide-mcp.exe', 'frost-snapshot-validator.exe', 'frost_held_read.exe', 'conpty.dll', 'OpenConsole.exe', 'LICENSE', 'NOTICE', $plugin)) {
+foreach ($name in @('frost.exe', 'frost-clang.exe', 'frost-analyzer.exe', 'frost_app.dll', 'frost-dbgeng-dap.exe', 'frost-update-apply.exe', 'crashpad_handler.exe', 'frostide-mcp.exe', 'frost-snapshot-validator.exe', 'frost_held_read.exe', 'conpty.dll', 'OpenConsole.exe', 'LICENSE', 'NOTICE', $plugin)) {
     if (-not (Test-Path -LiteralPath (Join-Path $Destination $name))) { Fail "the staged folder has no $name" }
 }
 if ((Get-FileHash -LiteralPath $tlsSource -Algorithm SHA256).Hash -ne
@@ -410,9 +420,9 @@ if ($asanRuntime) {
         Fail 'the staged ASan runtime differs from the pinned SDK runtime'
     }
 }
-# The staged ConPTY pair, DbgEng adapter and updater must match the build output exactly.
+# Every staged FrostIDE PE and the ConPTY pair must match the build output byte for byte.
 # DbgEng itself is System32-only: no debugger DLL is copied into this allowlisted payload.
-foreach ($name in @('conpty.dll', 'OpenConsole.exe', 'frost-dbgeng-dap.exe', 'frost-update-apply.exe')) {
+foreach ($name in @('frost.exe', 'frost_app.dll', 'frost-clang.exe', 'frost-analyzer.exe', 'frost-dbgeng-dap.exe', 'frost-update-apply.exe', 'frostide-mcp.exe', 'frost-snapshot-validator.exe', 'frost_held_read.exe', 'conpty.dll', 'OpenConsole.exe')) {
     $sourceHash = (Get-FileHash -LiteralPath (Join-Path $binDir $name) -Algorithm SHA256).Hash
     $stagedHash = (Get-FileHash -LiteralPath (Join-Path $Destination $name) -Algorithm SHA256).Hash
     if ($sourceHash -ne $stagedHash) { Fail "the staged $name differs from the build output" }
@@ -436,12 +446,12 @@ if ($bundle) {
     }
 }
 
-# 7. The symbol archive: all three IDE images must have the PDB their RSDS record names,
+# 7. The symbol archive: every shipped FrostIDE PE image must have the PDB its RSDS record names,
 # with the same GUID and age, in the build tree.
 $previous = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 $out = & $Python -I (Join-Path $PSScriptRoot 'symbolize.py') archive --stage $Destination --pdb-dir $binDir `
-    --output $symbolArchive --require frost.exe --require frost_app.dll --require frost-dbgeng-dap.exe --require frost-update-apply.exe 2>&1
+    --output $symbolArchive @requireSymbolArgs 2>&1
 $code = $LASTEXITCODE
 $ErrorActionPreference = $previous
 $out | ForEach-Object { Write-Host "stage: symbols: $_" }

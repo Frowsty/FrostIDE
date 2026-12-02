@@ -11,12 +11,12 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
-#include <sys/select.h>
 #include <sys/socket.h>
 
 #include <cerrno>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -71,12 +71,18 @@ struct BinaryLoopback::Impl {
                 return fail(ErrorCode::Timeout, "Mono transport deadline reached");
             const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
             const auto slice = std::min(left, std::chrono::microseconds(50000));
+#ifdef _WIN32
             timeval timeout{static_cast<long>(slice.count() / 1000000), static_cast<long>(slice.count() % 1000000)};
             fd_set set;
             FD_ZERO(&set);
             FD_SET(socket, &set);
             const int result = select(static_cast<int>(socket + 1), writable ? nullptr : &set,
                                       writable ? &set : nullptr, nullptr, &timeout);
+#else
+            const int timeoutMs = static_cast<int>(std::max<std::int64_t>(1, (slice.count() + 999) / 1000));
+            pollfd pfd{socket, static_cast<short>(writable ? POLLOUT : POLLIN), 0};
+            const int result = ::poll(&pfd, 1, timeoutMs);
+#endif
             if (result > 0)
                 return {};
             if (result < 0) {
@@ -114,10 +120,6 @@ Result<std::unique_ptr<BinaryLoopback>> BinaryLoopback::connect(std::uint16_t po
     impl->socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (impl->socket == invalid)
         return fail(ErrorCode::IoError, "Mono socket creation failed");
-#ifndef _WIN32
-    if (impl->socket >= FD_SETSIZE)
-        return fail(ErrorCode::OutOfRange, "Mono socket exceeds select limit");
-#endif
 #ifdef _WIN32
     u_long mode = 1;
     if (ioctlsocket(impl->socket, static_cast<long>(FIONBIO), &mode) != 0)
@@ -223,11 +225,17 @@ Result<bool> BinaryLoopback::pollReadable(Deadline until) {
         const auto slice = std::min({std::chrono::duration_cast<std::chrono::microseconds>(until - now),
                                      std::chrono::duration_cast<std::chrono::microseconds>(m_impl->deadline - now),
                                      std::chrono::microseconds(50000)});
+#ifdef _WIN32
         timeval timeout{static_cast<long>(slice.count() / 1000000), static_cast<long>(slice.count() % 1000000)};
         fd_set set;
         FD_ZERO(&set);
         FD_SET(m_impl->socket, &set);
         const int result = select(static_cast<int>(m_impl->socket + 1), &set, nullptr, nullptr, &timeout);
+#else
+        const int timeoutMs = static_cast<int>(std::max<std::int64_t>(1, (slice.count() + 999) / 1000));
+        pollfd pfd{m_impl->socket, POLLIN, 0};
+        const int result = ::poll(&pfd, 1, timeoutMs);
+#endif
         if (result < 0) {
 #ifndef _WIN32
             if (errno == EINTR)

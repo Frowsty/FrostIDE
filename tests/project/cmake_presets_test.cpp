@@ -443,5 +443,57 @@ TEST(CMakePresets, ListsLikeCMake) {
     EXPECT_EQ(formatCMakePresetListing({}), "");
 }
 
+TEST(CMakePresets, DisabledAndHiddenPresetsSkipValidationAndEnvMergeMatchesPlatformCase) {
+    MemTree tree;
+    tree.write("CMakePresets.json", R"({
+      "version": 6,
+      "configurePresets": [
+        {
+          "name": "tpl",
+          "hidden": true,
+          "binaryDir": "${unknownTemplateMacro}",
+          "environment": {"PATH": "base-path"}
+        },
+        {
+          "name": "win-only",
+          "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"},
+          "binaryDir": "${nonExistentMacroOnLinux}",
+          "cacheVariables": {"BAD": "${doesNotExist}"}
+        },
+        {
+          "name": "linux-active",
+          "inherits": "tpl",
+          "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux"},
+          "binaryDir": "${sourceDir}/build/linux",
+          "environment": {"Path": "child-path"}
+        }
+      ],
+      "buildPresets": [
+        {
+          "name": "win-build",
+          "configurePreset": "win-only",
+          "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"},
+          "targets": ["${unknownBuildMacro}"]
+        }
+      ]
+    })");
+    auto loaded = loadCMakePresets(tree.fs, MemTree::root(), linuxContext());
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().describe();
+    ASSERT_TRUE(loaded->has_value());
+    const CMakePresets& presets = **loaded;
+    const auto* winOnly = presets.findConfigurePreset("win-only");
+    ASSERT_NE(winOnly, nullptr);
+    EXPECT_FALSE(winOnly->enabled);
+    const auto* active = presets.findConfigurePreset("linux-active");
+    ASSERT_NE(active, nullptr);
+    EXPECT_TRUE(active->enabled);
+    if constexpr (io::kNativePathStyle == io::PathStyle::Windows) {
+        EXPECT_EQ(active->environment.size(), 1U) << "Path and PATH merge case-insensitively on Windows";
+        EXPECT_EQ(active->environment.front().second, std::optional<std::string>("child-path"));
+    } else {
+        EXPECT_EQ(active->environment.size(), 2U);
+    }
+}
+
 } // namespace
 } // namespace frost::project

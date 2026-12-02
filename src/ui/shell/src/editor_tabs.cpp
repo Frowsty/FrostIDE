@@ -707,10 +707,20 @@ void EditorTabGroup::showContextMenu(int index, QPoint globalPos) {
     connect(menu.addAction(pinned ? text("Unpin Tab") : text("Pin Tab")), &QAction::triggered, this,
             [this, at, pinned] { setPinned(at(), !pinned); });
     menu.addSeparator();
-    connect(menu.addAction(text("Copy Path")), &QAction::triggered, this,
-            [view] { QApplication::clipboard()->setText(QDir::toNativeSeparators(fromUtf8(view->path()))); });
-    connect(menu.addAction(text("Copy File Name")), &QAction::triggered, this,
-            [view] { QApplication::clipboard()->setText(QFileInfo(fromUtf8(view->path())).fileName()); });
+    connect(menu.addAction(text("Copy Path")), &QAction::triggered, this, [this, view] {
+        if (indexOfEditor(view) >= 0) {
+            if (QClipboard* clipboard = QApplication::clipboard()) {
+                clipboard->setText(QDir::toNativeSeparators(fromUtf8(view->path())));
+            }
+        }
+    });
+    connect(menu.addAction(text("Copy File Name")), &QAction::triggered, this, [this, view] {
+        if (indexOfEditor(view) >= 0) {
+            if (QClipboard* clipboard = QApplication::clipboard()) {
+                clipboard->setText(QFileInfo(fromUtf8(view->path())).fileName());
+            }
+        }
+    });
     menu.addSeparator();
     connect(menu.addAction(text("Select Next Tab")), &QAction::triggered, this, [this] { activateNext(); });
     connect(menu.addAction(text("Select Previous Tab")), &QAction::triggered, this, [this] { activatePrevious(); });

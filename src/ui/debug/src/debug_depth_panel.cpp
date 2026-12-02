@@ -6,6 +6,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -28,24 +29,28 @@ QString text(const rpc::Json& json, std::string_view key) {
 template<class T = rpc::Json, class Done>
 auto deliver(DebugController& controller, QWidget* owner, Done done, bool selectionBound = true) {
     QPointer<QWidget> guard(owner);
+    QPointer<DebugController> controllerGuard(&controller);
     const auto generation = controller.sessionGeneration();
     const auto frame = controller.selectedFrame();
     const auto thread = controller.selectedThread();
     const auto epoch = controller.session() ? controller.session()->inspectionGeneration() : 0;
-    return [guard, &controller, generation, epoch, frame, thread, selectionBound,
+    return [guard, controllerGuard, generation, epoch, frame, thread, selectionBound,
             done = std::move(done)](Result<T> result) mutable {
-        if (!guard)
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
             return;
         QMetaObject::invokeMethod(
-            guard,
-            [guard, &controller, generation, epoch, frame, thread, selectionBound, done,
+            app,
+            [guard, controllerGuard, generation, epoch, frame, thread, selectionBound, done,
              result = std::move(result)]() mutable {
-                if (!guard || controller.sessionGeneration() != generation || !controller.session())
+                if (!guard || !controllerGuard || controllerGuard->sessionGeneration() != generation ||
+                    !controllerGuard->session())
                     return;
-                if (selectionBound && (!controller.paused() || controller.session()->inspectionGeneration() != epoch))
+                if (selectionBound &&
+                    (!controllerGuard->paused() || controllerGuard->session()->inspectionGeneration() != epoch))
                     return;
-                const auto& current = controller.selectedFrame();
-                if (selectionBound && controller.selectedThread() != thread)
+                const auto& current = controllerGuard->selectedFrame();
+                if (selectionBound && controllerGuard->selectedThread() != thread)
                     return;
                 if (selectionBound && (bool(current) != bool(frame) || (frame && current->id != frame->id)))
                     return;

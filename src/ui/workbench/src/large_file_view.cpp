@@ -145,9 +145,15 @@ private:
                     page.offset = 0;
                     int currentLine = 1;
                     while (currentLine < targetLine && page.offset < page.size) {
+                        if (token.stop_requested())
+                            return;
                         auto bytes = worker->reader->read(page.offset, kPageBytes, token);
                         if (!bytes) {
                             page.error = bytes.error();
+                            break;
+                        }
+                        if (bytes->empty()) {
+                            page.size = page.offset;
                             break;
                         }
                         std::size_t consumed = 0;

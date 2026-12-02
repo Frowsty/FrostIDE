@@ -14,9 +14,10 @@
 #                 modules the changed files affect (io, rpc, sched, text and their dependents;
 #                 tools/verify_support.py tsan, ADR 0027 decision 5), or "tsan-quick not-needed"
 #                 when none is affected
-#   --full        additionally ASan+UBSan (Debug), TSan (RelWithDebInfo, every module) and the fuzz
-#                 smoke: the linux-clang-fuzz tree (libFuzzer + ASan + UBSan, RelWithDebInfo) runs
-#                 each fuzz target for FROST_FUZZ_SECONDS (60) through ctest -L '^fuzz$'
+#   --full        additionally Release (with Debug + Release self-test symbolization), ASan+UBSan
+#                 (Debug), TSan (RelWithDebInfo, every module) and the fuzz smoke: the
+#                 linux-clang-fuzz tree (libFuzzer + ASan + UBSan, RelWithDebInfo) runs each fuzz
+#                 target for FROST_FUZZ_SECONDS (60) through ctest -L '^fuzz$'
 #   --corpus      additionally the corpus tier (ADR 0077 decision 7, ADR 0078): tools/corpora.py
 #                 verify must find every pinned corpus of tests/corpus/corpora.lock.json under
 #                 ~/FrostBuilds/corpora (ext4; a missing or changed corpus fails, it is never
@@ -320,7 +321,7 @@ run_tsan_quick() {
         summary+=("tsan-quick not-needed"); return
     fi
     echo "verify.sh: TSan quick leg for $modules"
-    run_config tsan-quick linux-clang-tsan linux-clang-tsan -LE '^stress$' -L "$regex"
+    run_config tsan-quick linux-clang-tsan linux-clang-tsan -LE '^(stress|corpus)$' -L "$regex"
 }
 
 run_config debug linux-clang linux-clang-debug -LE '^(stress|corpus)$'
@@ -355,32 +356,36 @@ run_corpus() {
 }
 run_corpus
 
-# Symbolization of the self-test artifacts (--full only; ADR 0022). The Debug ctest run above
-# leaves a crash dump, a contract-violation dump and a freeze report in
-# build/linux-clang/selftest-artifacts/Debug (frost_process_tests), and tools/symbolize.py
-# check-selftest must resolve each to its marked source line with the pinned llvm-symbolizer.
-# Artifacts older than this run's lock file (a run whose tests did not run) count as none, and
-# "no-artifacts" fails. The ASan and TSan trees write artifacts of their own; they are not
-# symbolized.
 if [[ $FULL -eq 1 ]]; then
-    symbolize_dir="build/linux-clang/selftest-artifacts/Debug"
-    echo "=== symbolize ($symbolize_dir)"
-    if [[ -z "$(find "$symbolize_dir" -mindepth 2 -maxdepth 2 -name artifact.json -newer "$MIRROR.lock" 2>/dev/null)" ]]; then
-        summary+=("symbolize no-artifacts"); status=1
-    elif python3 -I tools/symbolize.py check-selftest --artifacts "$symbolize_dir" \
-            --llvm-symbolizer "$FROST_LLVM_ROOT/bin/llvm-symbolizer" --source-root "$MIRROR" 2>&1; then
-        summary+=("symbolize ok")
-    else
-        summary+=("symbolize FAILED"); status=1
-    fi
-fi
-
-if [[ $FULL -eq 1 ]]; then
+    run_config release linux-clang linux-clang-release -LE '^corpus$'
     run_config asan linux-clang-asan linux-clang-asan -LE '^corpus$'
     run_config tsan linux-clang-tsan linux-clang-tsan -LE '^corpus$'
     run_config fuzz linux-clang-fuzz linux-clang-fuzz -L '^fuzz$'
 else
     run_tsan_quick
+fi
+
+# Symbolization of the self-test artifacts (--full only; ADR 0022). The Debug and Release ctest
+# runs above leave a crash dump, a contract-violation dump and a freeze report in
+# build/linux-clang/selftest-artifacts/<Config> (frost_process_tests), and tools/symbolize.py
+# check-selftest must resolve each to its marked source line with the pinned llvm-symbolizer.
+# Artifacts older than this run's lock file (a run whose tests did not run) count as none, and
+# "no-artifacts" fails. The ASan and TSan trees write artifacts of their own; they are not
+# symbolized.
+if [[ $FULL -eq 1 ]]; then
+    for symbolize_config in Debug Release; do
+        symbolize_label="${symbolize_config,,}"
+        symbolize_dir="build/linux-clang/selftest-artifacts/$symbolize_config"
+        echo "=== symbolize $symbolize_label ($symbolize_dir)"
+        if [[ -z "$(find "$symbolize_dir" -mindepth 2 -maxdepth 2 -name artifact.json -newer "$MIRROR.lock" 2>/dev/null)" ]]; then
+            summary+=("symbolize $symbolize_label no-artifacts"); status=1
+        elif python3 -I tools/symbolize.py check-selftest --artifacts "$symbolize_dir" \
+                --llvm-symbolizer "$FROST_LLVM_ROOT/bin/llvm-symbolizer" --source-root "$MIRROR" 2>&1; then
+            summary+=("symbolize $symbolize_label ok")
+        else
+            summary+=("symbolize $symbolize_label FAILED"); status=1
+        fi
+    done
 fi
 
 # Runs tools/<name>.py on the mirror (which has no .git: frost-lint then walks it,
@@ -452,16 +457,27 @@ if [[ $CHECKS -eq 1 ]]; then
     # Vendored tree-sitter and libvterm sources stay as pinned (ADR 0023, 0051).
     echo "=== check: format"
     # An empty list (git failing, e.g. on safe.directory) must fail, not pass vacuously.
-    sources="$(git -C "$SOURCE" "${SOURCE_GIT_ARGS[@]}" ls-files '*.cpp' '*.hpp' '*.h' '*.c' '*.hpp.in' |
-        grep -Ev '^tests/toolchain_probe/banned/|^tests/[^/]+/fixtures/|^third_party/(tree-sitter|grammars|libvterm)/' || true)"
+    mapfile -t source_files < <(git -C "$SOURCE" "${SOURCE_GIT_ARGS[@]}" ls-files \
+        '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hh' '*.hpp' '*.hxx' '*.inl' '*.ipp' '*.hpp.in' |
+        grep -Ev '^tests/toolchain_probe/banned/|^tests/[^/]+/fixtures/|^third_party/(tree-sitter|grammars|libvterm)/' || true)
     unformatted=0
-    while IFS= read -r file; do
-        if ! clang-format --dry-run --Werror "$MIRROR/$file" > /dev/null 2>&1; then
-            echo "needs clang-format: $file"
-            unformatted=$((unformatted + 1))
+    batch_size=64
+    for ((i = 0; i < ${#source_files[@]}; i += batch_size)); do
+        batch=("${source_files[@]:i:batch_size}")
+        batch_paths=()
+        for file in "${batch[@]}"; do
+            batch_paths+=("$MIRROR/$file")
+        done
+        if ! clang-format --dry-run --Werror "${batch_paths[@]}" > /dev/null 2>&1; then
+            for file in "${batch[@]}"; do
+                if ! clang-format --dry-run --Werror "$MIRROR/$file" > /dev/null 2>&1; then
+                    echo "needs clang-format: $file"
+                    unformatted=$((unformatted + 1))
+                fi
+            done
         fi
-    done <<< "$sources"
-    if [[ -z "$sources" ]]; then summary+=("format FAILED (no files listed)"); status=1
+    done
+    if ((${#source_files[@]} == 0)); then summary+=("format FAILED (no files listed)"); status=1
     elif ((unformatted == 0)); then summary+=("format ok")
     else summary+=("format FAILED ($unformatted files)"); status=1; fi
     run_check frost_lint

@@ -54,8 +54,7 @@ def split_stage(stage: Path, archive: Path, tools: Path, images: list[str], repl
                 raise ValueError(f"staged FrostIDE ELF must be a regular file: {image}")
             build_id, has_debug = inspect(readelf, source)
             if not has_debug:
-                print(f"ELF symbols: {image} has no debug sections")
-                continue
+                raise ValueError(f"staged FrostIDE ELF has no debug sections: {image}")
             if not build_id:
                 raise ValueError(f"missing GNU build ID for {image}")
             debug_name = image + ".debug"

@@ -178,6 +178,19 @@ TEST(EditorView, NativeAccessibilityExposesResolvedDiagnosticRunsAndCaretMessage
     EXPECT_EQ(end, 6);
 }
 
+TEST(EditorView, AccessibleValueIsBoundedForLargeBuffers) {
+    FROST_REQUIRE_OFFSCREEN();
+    const std::string large(16384, 'a');
+    EditorHarness h(large);
+    auto* accessible = QAccessible::queryAccessibleInterface(h.view.get());
+    ASSERT_NE(accessible, nullptr);
+    auto* textInterface = accessible->textInterface();
+    ASSERT_NE(textInterface, nullptr);
+    EXPECT_EQ(textInterface->characterCount(), 16384);
+    EXPECT_LE(accessible->text(QAccessible::Value).size(), 4096);
+    EXPECT_EQ(textInterface->text(8000, 8004), QStringLiteral("aaaa"));
+}
+
 TEST(EditorView, TypingAppearsInTheDocumentAndRepaints) {
     FROST_REQUIRE_OFFSCREEN();
     HarnessOptions options;

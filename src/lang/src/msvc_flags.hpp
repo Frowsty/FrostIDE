@@ -97,7 +97,10 @@ namespace frost::lang::detail {
     if (iequals(platform, "Win32") || iequals(platform, "x86")) {
         return "--target=i686-pc-windows-msvc";
     }
-    if (iequals(platform, "ARM64") || iequals(platform, "ARM64EC")) {
+    if (iequals(platform, "ARM64EC")) {
+        return "--target=arm64ec-pc-windows-msvc";
+    }
+    if (iequals(platform, "ARM64")) {
         return "--target=aarch64-pc-windows-msvc";
     }
     if (iequals(platform, "ARM")) {
@@ -114,7 +117,7 @@ namespace frost::lang::detail {
     if (v == "stdcpp20") {
         return "/std:c++20";
     }
-    if (v == "stdcpplatest" || v == "stdcpp23") {
+    if (v == "stdcpplatest" || v == "stdcpp23" || v == "stdcpp23preview") {
         return "/std:c++latest";
     }
     return "/std:c++14"; // stdcpp14 and MSVC's default.

@@ -8,6 +8,7 @@
 
 #include "frost/core/assert.hpp"
 
+#include "batch_mapper.hpp"
 #include "display_layers.hpp"
 
 #include <algorithm>
@@ -776,12 +777,14 @@ InlayLayer InlayLayer::updated(std::span<const SpanEdit> rows, std::vector<SpanE
 InlayLayer InlayLayer::updated(std::span<const RawEdit> edits, const FoldLayer& fold, const WrapLayer& wrap,
                                std::span<const SpanEdit> rows, std::vector<SpanEdit>& out) const noexcept {
     out.insert(out.end(), rows.begin(), rows.end());
-    if (m_inlays.empty()) {
+    if (m_inlays.empty() || (edits.empty() && rows.empty())) {
         return *this;
     }
+    // m_inlays is sorted by (offset, bias), so BatchMapper maps all inlays in O(I + E) instead of O(I * E).
+    BatchMapper mapper(edits);
     std::vector<Inlay> mapped = m_inlays;
     for (Inlay& item : mapped) {
-        item.offset = mapOffset(item.offset, item.bias, edits);
+        item.offset = ByteOffset{mapper.map(item.offset.value(), item.bias)};
     }
     const auto less = [](const Inlay& a, const Inlay& b) {
         if (a.offset != b.offset) {

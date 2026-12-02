@@ -53,6 +53,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace frost::app {
@@ -68,9 +69,22 @@ sched::Task<void> stopOwnedClangd(std::shared_ptr<lang::ClangdService> service, 
 }
 
 // CPP-3: rewrites the owned database (blocking I/O, so on a worker); retained by the task.
-sched::Task<void> refreshOwnedCommands(std::shared_ptr<lang::CMakeCompileCommandsProvider> provider) {
-    if (auto located = provider->locate(); !located)
+sched::Task<void> refreshOwnedCommands(std::shared_ptr<lang::CMakeCompileCommandsProvider> provider,
+                                       QPointer<Workbench> self, std::uint64_t generation,
+                                       std::function<void(Workbench&, std::uint64_t)> onRefreshed) {
+    if (auto located = provider->locate(); !located) {
         log::warn(kLog, "the owned compile commands were not rewritten: {}", located.error().describe());
+        co_return;
+    }
+    if (QCoreApplication* app = QCoreApplication::instance()) {
+        QMetaObject::invokeMethod(
+            app,
+            [self, generation, onRefreshed = std::move(onRefreshed)] {
+                if (self && onRefreshed)
+                    onRefreshed(*self, generation);
+            },
+            Qt::QueuedConnection);
+    }
     co_return;
 }
 
@@ -119,16 +133,103 @@ bool isUnambiguousCppExtension(std::string_view extension) noexcept {
     return std::ranges::find(kCpp, extension) != kCpp.end();
 }
 
-bool isCppHeaderExtension(std::string_view extension) noexcept {
+[[maybe_unused]] bool isCppHeaderExtension(std::string_view extension) noexcept {
     static constexpr std::array<std::string_view, 8> kHeaders{".h",   ".hh",  ".hpp", ".hxx",
                                                               ".h++", ".inl", ".ipp", ".tpp"};
     return std::ranges::find(kHeaders, extension) != kHeaders.end();
 }
 
+constexpr std::uint64_t kHeaderFallbackProbeBytes = 4096U;
+
 bool textLooksLikeCpp(std::string_view source) noexcept {
     for (const std::string_view marker : {"std::", "namespace ", "class ", "template<", "template <", "constexpr "}) {
         if (source.find(marker) != std::string_view::npos)
             return true;
+    }
+    return false;
+}
+
+bool snapshotLooksLikeCppHeader(const text::Snapshot& snapshot) {
+    const ByteOffset end = std::min(snapshot.size(), ByteOffset{kHeaderFallbackProbeBytes});
+    return textLooksLikeCpp(snapshot.text(text::ByteRange{ByteOffset{0}, end}));
+}
+
+lang::CompileCommand buildFallbackCompileCommand(io::IFileSystem& fs, std::string_view projectRoot,
+                                                 std::string_view path, [[maybe_unused]] std::string_view ext) {
+    lang::CompileCommand fallback;
+    fallback.directory = projectRoot.empty() ? std::string(io::parentPath(path)) : std::string(projectRoot);
+    fallback.file = std::string(path);
+    if constexpr (io::kNativePathStyle == io::PathStyle::Windows) {
+        fallback.arguments = {"clang-cl", "/std:c++20", "/TP"};
+    } else {
+        fallback.arguments = {"clang++", "-std=c++20"};
+        if (isCppHeaderExtension(ext)) {
+            fallback.arguments.emplace_back("-x");
+            fallback.arguments.emplace_back("c++-header");
+        }
+    }
+    for (std::string& includeFlag : workspaceFallbackIncludes(fs, projectRoot))
+        fallback.arguments.push_back(std::move(includeFlag));
+    fallback.arguments.emplace_back(path);
+    return fallback;
+}
+
+// Tracks per-(clangd generation, restart count) fallback probes and OverlayCDB entries on Workbench.
+class ClangdFallbackTracker final : public QObject {
+public:
+    explicit ClangdFallbackTracker(QObject* parent) : QObject(parent) {
+        setObjectName(QStringLiteral("_frostClangdFallbackTracker"));
+    }
+    std::uint64_t generation = 0;
+    unsigned restarts = 0;
+    std::unordered_set<std::string> probedKeys;
+    std::unordered_set<std::string> overlaidKeys;
+
+    void syncGeneration(std::uint64_t currentGeneration, unsigned currentRestarts) {
+        if (generation != currentGeneration || restarts != currentRestarts) {
+            generation = currentGeneration;
+            restarts = currentRestarts;
+            probedKeys.clear();
+            overlaidKeys.clear();
+        }
+    }
+    void reset(std::uint64_t currentGeneration, unsigned currentRestarts = 0) {
+        generation = currentGeneration;
+        restarts = currentRestarts;
+        probedKeys.clear();
+        overlaidKeys.clear();
+    }
+};
+
+ClangdFallbackTracker& fallbackTracker(Workbench& workbench, std::uint64_t generation, unsigned restarts = 0) {
+    auto* tracker = static_cast<ClangdFallbackTracker*>(
+        workbench.findChild<QObject*>(QStringLiteral("_frostClangdFallbackTracker"), Qt::FindDirectChildrenOnly));
+    if (tracker == nullptr)
+        tracker = new ClangdFallbackTracker(&workbench);
+    tracker->syncGeneration(generation, restarts);
+    return *tracker;
+}
+
+bool pushCppFallbackOnce(Workbench& workbench, io::IFileSystem& fs, std::string_view projectRoot,
+                         lang::ClangdService& clangd, std::uint64_t generation, DocumentEditorView& view,
+                         bool usesFallback) {
+    auto& tracker = fallbackTracker(workbench, generation, clangd.restarts());
+    const std::string key = lang::documentKey(view.path());
+    if (!usesFallback) {
+        tracker.probedKeys.insert(key);
+        return false;
+    }
+    if (!tracker.probedKeys.insert(key).second)
+        return false;
+    const std::string ext = extensionOf(view.path());
+    const bool cppFile = isUnambiguousCppExtension(ext) ||
+                         (ext == ".h" && snapshotLooksLikeCppHeader(view.document().document().text()));
+    if (!cppFile)
+        return false;
+    const lang::CompileCommand fallback = buildFallbackCompileCommand(fs, projectRoot, view.path(), ext);
+    if (clangd.notify("workspace/didChangeConfiguration", lang::compilationDatabaseChange(fallback))) {
+        tracker.overlaidKeys.insert(key);
+        return true;
     }
     return false;
 }
@@ -472,9 +573,9 @@ void Workbench::startClangd(const std::string& root) {
     // The owned server supervisors are joined before Workbench's QObject base is destroyed;
     // this worker callback only posts, and the queued GUI callback rechecks the controller.
     options.onLifecycle = [self = QPointer<Workbench>(this), generation] {
-        if (self)
+        if (QCoreApplication* app = QCoreApplication::instance())
             QMetaObject::invokeMethod(
-                self.data(),
+                app,
                 [self, generation] {
                     if (!self || self->m_clangdGeneration != generation)
                         return;
@@ -484,63 +585,58 @@ void Workbench::startClangd(const std::string& root) {
                         self->m_language->structureChanged();
                     // Reads the new server's database for languageReadiness before anyone asks, under
                     // the spelling clangdUsesFallbackFlags looks it up by (normalised <dir>/name).
-                    if (self->m_clangd && self->m_clangd->state() == lang::ClangdState::Running) {
-                        if (const auto location = self->m_clangd->compileCommands()) {
-                            auto joined = io::joinPath(location->directory, "compile_commands.json");
-                            if (auto file = joined ? io::normalizePath(*joined) : joined)
-                                (void)self->compileDatabaseState(*file);
+                    if (!self->m_clangd || self->m_clangd->state() != lang::ClangdState::Running) {
+                        const unsigned restarts = self->m_clangd ? self->m_clangd->restarts() : 0U;
+                        fallbackTracker(*self, generation, restarts).reset(generation, restarts);
+                        return;
+                    }
+                    if (const auto location = self->m_clangd->compileCommands()) {
+                        auto joined = io::joinPath(location->directory, "compile_commands.json");
+                        if (auto file = joined ? io::normalizePath(*joined) : joined)
+                            (void)self->compileDatabaseState(*file);
+                    }
+                    auto& tracker = fallbackTracker(*self, generation, self->m_clangd->restarts());
+                    for (const std::string& overlaid : tracker.overlaidKeys) {
+                        if (self->clangdUsesFallbackFlags(overlaid) == false) {
+                            log::info(kLog,
+                                      "real compile commands appeared for fallback-overlaid file: restarting clangd");
+                            self->restartClangd();
+                            return;
                         }
-                        for (DocumentEditorView* view : self->m_editors->uniqueDocumentViews()) {
-                            if (!isCFamilySource(view->path()) || self->clangdUsesFallbackFlags(view->path()) != true)
-                                continue;
-                            const std::string ext = extensionOf(view->path());
-                            const bool cppFile =
-                                isUnambiguousCppExtension(ext) ||
-                                (ext == ".h" && textLooksLikeCpp(view->document().document().text().text()));
-                            if (!cppFile)
-                                continue;
-                            lang::CompileCommand fallback;
-                            fallback.directory = self->m_projectRoot.empty() ? std::string(io::parentPath(view->path()))
-                                                                             : self->m_projectRoot;
-                            fallback.file = view->path();
-                            fallback.arguments = {"clang++", "-std=c++20"};
-                            if (isCppHeaderExtension(ext)) {
-                                fallback.arguments.emplace_back("-x");
-                                fallback.arguments.emplace_back("c++-header");
-                            }
-                            for (std::string& includeFlag :
-                                 workspaceFallbackIncludes(self->m_services.fs, self->m_projectRoot))
-                                fallback.arguments.push_back(std::move(includeFlag));
-                            fallback.arguments.push_back(view->path());
-                            (void)self->m_clangd->notify("workspace/didChangeConfiguration",
-                                                         lang::compilationDatabaseChange(fallback));
-                        }
+                    }
+                    for (DocumentEditorView* view : self->m_editors->uniqueDocumentViews()) {
+                        if (!isCFamilySource(view->path()))
+                            continue;
+                        pushCppFallbackOnce(*self, self->m_services.fs, self->m_projectRoot, *self->m_clangd,
+                                            generation, *view, self->clangdUsesFallbackFlags(view->path()) == true);
                     }
                 },
                 Qt::QueuedConnection);
     };
-    // Called on clangd's threads; the queued calls die with this object.
-    options.onProgress = [this, generation](const lang::ClangdProgress& progress) {
-        QMetaObject::invokeMethod(
-            this,
-            [this, generation, progress] {
-                if (generation == m_clangdGeneration)
-                    onClangdProgress(progress);
-            },
-            Qt::QueuedConnection);
+    // Called on clangd's threads; dispatch via QCoreApplication and re-check QPointer on the GUI thread.
+    options.onProgress = [self = QPointer<Workbench>(this), generation](const lang::ClangdProgress& progress) {
+        if (QCoreApplication* app = QCoreApplication::instance())
+            QMetaObject::invokeMethod(
+                app,
+                [self, generation, progress] {
+                    if (self && generation == self->m_clangdGeneration)
+                        self->onClangdProgress(progress);
+                },
+                Qt::QueuedConnection);
     };
     m_clangd = std::make_shared<lang::ClangdService>(m_services.launcher, io::AsyncContext{*m_reactor, *m_pool},
                                                      std::move(options));
     lang::setResourceGovernor(*m_clangd, m_resourceGovernor);
-    m_clangdListener =
-        m_clangd->diagnostics().addListener([this, generation](const lang::FileDiagnostics& diagnostics) {
-            QMetaObject::invokeMethod(
-                this,
-                [this, generation, file = diagnostics.file] {
-                    if (generation == m_clangdGeneration)
-                        onLiveDiagnostics(file);
-                },
-                Qt::QueuedConnection);
+    m_clangdListener = m_clangd->diagnostics().addListener(
+        [self = QPointer<Workbench>(this), generation](const lang::FileDiagnostics& diagnostics) {
+            if (QCoreApplication* app = QCoreApplication::instance())
+                QMetaObject::invokeMethod(
+                    app,
+                    [self, generation, file = diagnostics.file] {
+                        if (self && generation == self->m_clangdGeneration)
+                            self->onLiveDiagnostics(file);
+                    },
+                    Qt::QueuedConnection);
         });
     if (auto started = m_clangd->start(); !started) {
         notify(text("clangd cannot start"), qs(started.error().message()), ui::NotificationKind::Warning);
@@ -622,7 +718,30 @@ void Workbench::refreshOwnedCompileCommands() {
         task.join();
         return true;
     });
-    m_retiredClangd.push_back(m_pool->spawn(sched::Lane::Background, refreshOwnedCommands(m_cmakeCommands)));
+    const auto generation = m_clangdGeneration;
+    m_retiredClangd.push_back(m_pool->spawn(
+        sched::Lane::Background,
+        refreshOwnedCommands(
+            m_cmakeCommands, QPointer<Workbench>(this), generation, [](Workbench& wb, std::uint64_t expectedGen) {
+                if (!wb.m_clangd || wb.m_clangdGeneration != expectedGen)
+                    return;
+                auto& tracker = fallbackTracker(wb, expectedGen, wb.m_clangd->restarts());
+                if (tracker.overlaidKeys.empty())
+                    return;
+                if (const auto location = wb.m_clangd->compileCommands()) {
+                    auto joined = io::joinPath(location->directory, "compile_commands.json");
+                    if (auto file = joined ? io::normalizePath(*joined) : joined)
+                        (void)wb.compileDatabaseState(*file);
+                }
+                for (const std::string& overlaid : tracker.overlaidKeys) {
+                    if (wb.clangdUsesFallbackFlags(overlaid) == false) {
+                        log::info(kLog, "refreshed compile commands cover fallback-overlaid file: restarting "
+                                        "clangd");
+                        wb.restartClangd();
+                        return;
+                    }
+                }
+            })));
 }
 
 void Workbench::attachResolveContext() {
@@ -725,6 +844,7 @@ void Workbench::stopClangd() {
     m_clangdCMakeState.clear();
     m_clangdTrusted = false;
     ++m_clangdGeneration;
+    fallbackTracker(*this, m_clangdGeneration).reset(m_clangdGeneration);
     std::erase_if(m_retiredClangd, [](auto& stopped) {
         if (!stopped.ready())
             return false;
@@ -780,32 +900,21 @@ void Workbench::syncClangdDocument(DocumentEditorView& view) {
         return;
     }
     const text::Document& document = view.document().document();
-    const auto applyCppFallbackIfNeeded = [&] {
-        if (m_clangd->state() != lang::ClangdState::Running || clangdUsesFallbackFlags(view.path()) != true)
+    const auto maybeApplyFallback = [&] {
+        if (m_clangd->state() != lang::ClangdState::Running)
             return;
-        const std::string ext = extensionOf(view.path());
-        const bool cppFile =
-            isUnambiguousCppExtension(ext) || (ext == ".h" && textLooksLikeCpp(document.text().text()));
-        if (!cppFile)
-            return;
-        lang::CompileCommand fallback;
-        fallback.directory = m_projectRoot.empty() ? std::string(io::parentPath(view.path())) : m_projectRoot;
-        fallback.file = view.path();
-        fallback.arguments = {"clang++", "-std=c++20"};
-        if (isCppHeaderExtension(ext)) {
-            fallback.arguments.emplace_back("-x");
-            fallback.arguments.emplace_back("c++-header");
-        }
-        for (std::string& includeFlag : workspaceFallbackIncludes(m_services.fs, m_projectRoot))
-            fallback.arguments.push_back(std::move(includeFlag));
-        fallback.arguments.push_back(view.path());
-        (void)m_clangd->notify("workspace/didChangeConfiguration", lang::compilationDatabaseChange(fallback));
+        pushCppFallbackOnce(*this, m_services.fs, m_projectRoot, *m_clangd, m_clangdGeneration, view,
+                            clangdUsesFallbackFlags(view.path()) == true);
     };
     if (auto opened = m_clangd->openDocument(view.path(), document.text()); opened) {
-        applyCppFallbackIfNeeded();
+        maybeApplyFallback();
         return;
     }
-    applyCppFallbackIfNeeded();
+    // Already open: never re-probe/push fallback on every edit unless this file was not probed yet
+    // in the current clangd generation + restart count (e.g. opened before clangd reached Running).
+    if (!fallbackTracker(*this, m_clangdGeneration, m_clangd->restarts())
+             .probedKeys.contains(lang::documentKey(view.path())))
+        maybeApplyFallback();
     // Already open: a ChangeSet that continues from no known version sends the whole text.
     text::ChangeSet whole;
     whole.baseVersion = std::numeric_limits<std::uint64_t>::max();
@@ -850,8 +959,8 @@ void Workbench::onLiveDiagnostics(const std::string& file) {
                                                                                 : std::vector<ui::EditorDiagnostic>{});
             refreshMarkers(*view);
         }
+        refreshLiveProblems();
     }
-    refreshLiveProblems();
 }
 
 void Workbench::refreshLiveProblems() {

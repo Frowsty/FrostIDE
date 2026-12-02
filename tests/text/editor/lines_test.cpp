@@ -5,12 +5,15 @@
 // join lines, line comments (C++, CMake, the block-token fallback for XML, plain text) and block
 // comments, each as one undo step.
 
+#include "frost/text/anchor.hpp"
 #include "frost/text/editor/commands.hpp"
 #include "frost/text/editor/language.hpp"
 
+#include "../../../src/text/editor/src/command_support.hpp"
 #include "text/editor/editor_fixture.hpp"
 #include <gtest/gtest.h>
 
+#include <random>
 #include <string>
 #include <string_view>
 
@@ -122,6 +125,37 @@ TEST(LineOps, BlockComments) {
     EXPECT_EQ(applied("x|", commands::toggleBlockComment), "x/*|*/");
     EXPECT_EQ(applied("/* a| */", commands::toggleBlockComment), " a| ");
     EXPECT_EQ(inLanguage("python", "|x = 1", commands::toggleBlockComment), "# |x = 1"); // No block tokens.
+}
+
+TEST(BatchBuilder, MapMatchesReferenceMapOffsetOnRandomBatches) {
+    using frost::ByteOffset;
+    using frost::text::Bias;
+    using frost::text::ByteRange;
+    using frost::text::detail::BatchBuilder;
+
+    std::mt19937 rng(20261201);
+    for (int trial = 0; trial < 200; ++trial) {
+        BatchBuilder batch;
+        std::uint64_t pos = 0;
+        const int editCount = static_cast<int>(rng() % 25);
+        for (int i = 0; i < editCount; ++i) {
+            // Mix gaps, touching runs (gap == 0), inserts, deletes, replacements and no-ops.
+            const std::uint64_t gap = (rng() % 3 == 0) ? 0 : (rng() % 5);
+            pos += gap;
+            const std::uint64_t len = (rng() % 3 == 0) ? 0 : (rng() % 4);
+            const std::size_t newLen = (rng() % 4 == 0) ? 0 : static_cast<std::size_t>(rng() % 6);
+            batch.add(ByteRange{ByteOffset{pos}, ByteOffset{pos + len}}, std::string(newLen, 'a'));
+            pos += len;
+        }
+        batch.finish();
+        const auto raw = batch.raw();
+        for (std::uint64_t x = 0; x <= pos + 4; ++x) {
+            for (const Bias bias : {Bias::Left, Bias::Right}) {
+                EXPECT_EQ(batch.map(ByteOffset{x}, bias), frost::text::mapOffset(ByteOffset{x}, bias, raw))
+                    << "trial=" << trial << " x=" << x << " bias=" << static_cast<int>(bias);
+            }
+        }
+    }
 }
 
 #undef M_A

@@ -6,6 +6,7 @@
 // tests/io/io_test_child.cpp), input, one run per configuration, a before-launch handler that
 // resolves the program, and a launch failure. Stop of a whole tree is run_manager_tree_test.cpp.
 
+#include "frost/build/run_session.hpp"
 #include "frost/io/path.hpp"
 #include "frost/io/process.hpp"
 #include "frost/run/run_configuration.hpp"
@@ -243,6 +244,31 @@ TEST(RunManager, ALaunchFailureIsReportedNotRun) {
     EXPECT_EQ(finished.result->error->code(), ErrorCode::NotFound) << finished.result->error->describe();
     EXPECT_FALSE(finished.result->beforeLaunchFailed);
     EXPECT_EQ(finished.events, std::vector<std::string>{"finished"});
+}
+
+TEST(RunManager, StoppingRunSessionWithFullStdinPipeDoesNotHangWriter) {
+    io::ProcessSpec spec = test::childSpec({"sleep", "60000"});
+    spec.stdinMode = io::Stdio::Pipe;
+    spec.stdoutMode = io::Stdio::Pipe;
+    spec.stderrMode = io::Stdio::Pipe;
+    spec.killOnClose = true;
+
+    build::RunSessionOptions options;
+    options.terminateDescendantsOnExit = false;
+    auto session =
+        build::RunSession::start(io::realProcessLauncher(), spec, build::RunSessionCallbacks{}, systemClock(), options);
+    ASSERT_TRUE(session.has_value()) << session.error().describe();
+
+    // Fill the OS stdin pipe buffer so the writer thread blocks in writeStdin().
+    ASSERT_TRUE((*session)->writeInput(std::string(4 * 1024 * 1024, 'x')).has_value());
+    std::this_thread::sleep_for(50ms);
+
+    const auto stoppedAt = std::chrono::steady_clock::now();
+    (*session)->stop();
+    const auto outcome = (*session)->waitFor(10s);
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_TRUE(outcome->stopped);
+    EXPECT_LT(std::chrono::steady_clock::now() - stoppedAt, 5s);
 }
 
 } // namespace

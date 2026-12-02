@@ -69,11 +69,7 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
             return !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_');
         }))
         return refuse("invalid-input", "New name must be one C++ identifier");
-    auto inside = [&](llvm::StringRef path) {
-        return path == root ||
-               (path.starts_with(root) && path.size() > root.size() &&
-                (llvm::sys::path::is_separator(root.back()) || llvm::sys::path::is_separator(path[root.size()])));
-    };
+    auto inside = [&](llvm::StringRef path) { return pathInside(path, root); };
     if (!inside(anchor) || (!seed.empty() && !inside(seed)))
         return refuse("unsupported", "Selection must belong to the captured project");
     std::string error;
@@ -84,7 +80,10 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
     auto commands = database->getAllCompileCommands();
     if (commands.empty() || commands.size() > 16384)
         return refuse("unsupported", "Compilation database is empty or exceeds16384 configurations");
-    const bool creation = input.getString("operation").value_or("") == "create-from-usage";
+    const auto operation = input.getString("operation").value_or("");
+    const bool creation = operation == "create-from-usage";
+    const bool fileLocal =
+        operation == "extract-variable" || operation == "extract-constant" || operation == "inline-variable";
     bool hasSeed = seed.empty();
     llvm::json::Array pch;
     for (auto& command : commands) {
@@ -94,16 +93,13 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
             return refuse("unsupported", "Compilation database contains an unowned source or empty command");
         if (command.Directory.find('\0') != std::string::npos || command.Filename.find('\0') != std::string::npos)
             return refuse("invalid-input", "NUL in compilation path");
-        hasSeed |= command.Filename == seed;
+        hasSeed |= pathEquals(command.Filename, seed);
         std::vector<std::string> args;
-        const auto driverName = llvm::sys::path::filename(command.CommandLine[0]);
-        const bool cl =
-            driverName == "cl.exe" || driverName == "cl" || driverName == "clang-cl.exe" || driverName == "clang-cl";
-        const bool c = driverName == "clang" || driverName == "clang.exe" || driverName == "gcc" ||
-                       driverName == "gcc.exe" || driverName == "cc";
-        if (!cl && !c && driverName != "clang++" && driverName != "clang++.exe" && driverName != "g++" &&
-            driverName != "g++.exe" && driverName != "c++")
+        const auto driverKind = classifyCompilerDriver(command.CommandLine[0], command.Filename);
+        if (driverKind == CompilerDriverKind::Unsupported)
             return refuse("unsupported", "Compilation command uses an unsupported compiler wrapper");
+        const bool cl = driverKind == CompilerDriverKind::Cl;
+        const bool c = driverKind == CompilerDriverKind::C;
         llvm::SmallString<256> driver(resource);
         for (int i = 0; i != 3; ++i)
             llvm::sys::path::remove_filename(driver);
@@ -161,12 +157,22 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
     }
     if (!hasSeed)
         return refuse("invalid-input", "Seed translation unit is absent from complete compilation database");
-    std::stable_sort(commands.begin(), commands.end(),
-                     [&](const auto& a, const auto& b) { return (a.Filename == seed) > (b.Filename == seed); });
+    std::stable_sort(commands.begin(), commands.end(), [&](const auto& a, const auto& b) {
+        return pathEquals(a.Filename, seed) > pathEquals(b.Filename, seed);
+    });
+    std::vector<clang::tooling::CompileCommand> activeCommands;
+    if (fileLocal) {
+        for (auto& command : commands) {
+            if (pathEquals(command.Filename, anchor))
+                activeCommands.push_back(std::move(command));
+        }
+    } else {
+        activeCommands = std::move(commands);
+    }
     llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem> physical(new llvm::vfs::OverlayFileSystem(
         llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>(llvm::vfs::createPhysicalFileSystem().release())));
     llvm::IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> overlays(new llvm::vfs::InMemoryFileSystem);
-    std::set<std::string> overlayPaths;
+    std::set<std::string, PathLess> overlayPaths;
     if (const auto* supplied = input.getArray("overlays"))
         for (const auto& value : *supplied) {
             const auto* object = value.getAsObject();
@@ -183,15 +189,14 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
     physical->pushOverlay(overlays);
     llvm::IntrusiveRefCntPtr<SnapshotFileSystem> frozen(
         new SnapshotFileSystem(physical, 32768, 512ULL * 1024 * 1024, 64ULL * 1024 * 1024));
-    const bool generation = input.getString("operation").value_or("").starts_with("generate-");
-    const auto operation = input.getString("operation").value_or("");
+    const bool generation = operation.starts_with("generate-");
     const bool signature = operation == "change-signature" || operation == "edit-signature";
     SignaturePlanner signatures(input, root, anchor, static_cast<unsigned>(input.getInteger("offset").value_or(0)));
-    if (!generation && !signature && (seed != anchor || seed.empty()))
+    if (!generation && !signature && (!pathEquals(seed, anchor) || seed.empty()))
         return refuse("unsupported", "AST operations require a selected source translation unit, not a header");
     std::map<std::string, std::string> candidates;
     bool selected = false;
-    for (const auto& command : commands) {
+    for (const auto& command : activeCommands) {
         Diagnostics diagnostics;
         CreateUsageDiagnostics recovered(anchor, root, static_cast<unsigned>(*offset));
         auto ast =
@@ -205,7 +210,7 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
                 return refuse("unsupported", error);
             continue;
         }
-        if (!generation && command.Filename != anchor)
+        if (!generation && !pathEquals(command.Filename, anchor))
             continue;
         std::optional<std::string> candidate;
         std::string target = anchor;
@@ -238,7 +243,7 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
     if (signature) {
         if (!signatures.found())
             return refuse("unsupported", "Selected function has no captured declaration");
-        for (const auto& command : commands) {
+        for (const auto& command : activeCommands) {
             Diagnostics diagnostics;
             auto ast = projectAST(command, frozen, {}, diagnostics);
             if (!ast || !frozen->error.empty())
@@ -255,7 +260,7 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
         candidates = std::move(*planned);
     }
     std::size_t configuration = 0;
-    for (const auto& command : commands) {
+    for (const auto& command : activeCommands) {
         Diagnostics diagnostics;
         auto ast = projectAST(command, frozen, candidates, diagnostics);
         if (!ast || !frozen->error.empty())
@@ -310,7 +315,7 @@ llvm::json::Object astPlan(const llvm::json::Object& input, llvm::StringRef reso
     result["files"] = std::move(files);
     result["dependencies"] = std::move(dependencies);
     result["missingDependencies"] = std::move(missing);
-    result["translationUnitConfigurations"] = commands.size();
+    result["translationUnitConfigurations"] = activeCommands.size();
     result["pch"] = std::move(pch);
     result["compilationDatabaseSha256"] = sha256(*databaseValue);
     result["coverage"] = "all captured configurations; frozen dependencies; bounded AST operation; candidate reparse";
