@@ -198,9 +198,34 @@ void applyToolWindowChromePalette(QWidget* root) {
     }
 }
 
+class ToolWindowStack final : public QStackedWidget {
+public:
+    explicit ToolWindowStack(QWidget* parent = nullptr) : QStackedWidget(parent) {
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    }
+
+    [[nodiscard]] QSize sizeHint() const override {
+        if (const QWidget* current = currentWidget(); current != nullptr) {
+            return current->sizeHint();
+        }
+        return {280, 220};
+    }
+
+    // Do not let hidden or wide tool window pages (e.g., Commit, Solution Explorer combos) lock the
+    // splitter's minimum width above ToolWindowManager::kMinimumSize.
+    [[nodiscard]] QSize minimumSizeHint() const override { return {0, 0}; }
+};
+
 class ToolWindowPanel final : public QFrame {
 public:
-    explicit ToolWindowPanel(QWidget* parent = nullptr) : QFrame(parent) { setFrameShape(QFrame::NoFrame); }
+    explicit ToolWindowPanel(QWidget* parent = nullptr) : QFrame(parent) {
+        setFrameShape(QFrame::NoFrame);
+        setMinimumSize(ToolWindowManager::kMinimumSize, ToolWindowManager::kMinimumSize);
+    }
+
+    [[nodiscard]] QSize minimumSizeHint() const override {
+        return {ToolWindowManager::kMinimumSize, ToolWindowManager::kMinimumSize};
+    }
 
 protected:
     void paintEvent(QPaintEvent*) override {
@@ -633,6 +658,8 @@ void ToolWindowManager::buildSide(ToolWindowSide which) {
     panel->installEventFilter(this);
     s.title = new QLabel(panel);
     s.title->setObjectName(QStringLiteral("toolWindowTitle"));
+    s.title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    s.title->setMinimumWidth(0);
     QFont bold = s.title->font();
     bold.setBold(true);
     s.title->setFont(bold);
@@ -660,7 +687,7 @@ void ToolWindowManager::buildSide(ToolWindowSide which) {
         connect(optionsMenu->addAction(text("Expand Size (+60 px)")), &QAction::triggered, this,
                 [this, shown] { setSize(shown, size(shown) + 60); });
         connect(optionsMenu->addAction(text("Shrink Size (-60 px)")), &QAction::triggered, this,
-                [this, shown] { setSize(shown, std::max(120, size(shown) - 60)); });
+                [this, shown] { setSize(shown, std::max(kMinimumSize, size(shown) - 60)); });
         connect(optionsMenu->addAction(text("Reset Default Size")), &QAction::triggered, this,
                 [this, which, shown] { setSize(shown, which == ToolWindowSide::Bottom ? 220 : 280); });
         optionsMenu->addSeparator();
@@ -716,7 +743,7 @@ void ToolWindowManager::buildSide(ToolWindowSide which) {
     header->addWidget(hideButton);
     auto* separator = new ToolWindowHeaderSeparator(panel);
     separator->setObjectName(QStringLiteral("toolWindowHeaderSeparator"));
-    s.stack = new QStackedWidget(panel);
+    s.stack = new ToolWindowStack(panel);
     auto* layout = new QVBoxLayout(panel);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);

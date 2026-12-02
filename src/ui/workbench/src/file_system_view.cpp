@@ -304,8 +304,10 @@ FileSystemView::FileSystemView(QWidget* parent, sched::IScheduler* scheduler)
     layout->setSpacing(0);
     m_search->setObjectName(QStringLiteral("speedSearch"));
     m_search->setPlaceholderText(text("Search for:"));
+    m_search->setMinimumWidth(0);
     m_search->hide();
     m_tree->setObjectName(QStringLiteral("fileSystemTree"));
+    m_tree->setMinimumWidth(0);
     m_tree->setModel(m_model);
     m_tree->setHeaderHidden(true);
     m_tree->setUniformRowHeights(true);
@@ -324,6 +326,7 @@ FileSystemView::FileSystemView(QWidget* parent, sched::IScheduler* scheduler)
     m_tree->viewport()->installEventFilter(this);
     m_search->installEventFilter(this);
     m_empty->setObjectName(QStringLiteral("fileSystemEmpty"));
+    m_empty->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_empty->setWordWrap(true);
     m_empty->setAlignment(Qt::AlignCenter);
     layout->addWidget(m_search);

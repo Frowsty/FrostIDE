@@ -760,4 +760,33 @@ TEST(ShellWindow, RiderHeaderControlsAndQuickSwitchThemeCatalog) {
     EXPECT_GE(optionsBtn->menu()->actions().size(), 4);
 }
 
+TEST(ShellWindow, ProjectSidePanelCanShrinkBelowWideSiblingMinimumWidth) {
+    ShellRig rig;
+    ShellWindow window(rig.environment());
+    window.resize(1200, 800);
+    frost::ui::test::showAndWait(window);
+
+    // Dock a wide sibling (like Commit) on the Left side alongside Project; hidden or wide pages
+    // must not force the Left splitter pane to stay wide when the user shrinks Project.
+    auto* wideSibling = new QWidget();
+    wideSibling->setMinimumWidth(380);
+    window.toolWindows().setContent(tool_windows::kCommit, wideSibling);
+
+    window.toolWindows().show(tool_windows::kProject, false);
+    QCoreApplication::processEvents();
+
+    auto* leftPanel = window.findChild<QWidget*>(QStringLiteral("toolWindowPanel.left"));
+    ASSERT_NE(leftPanel, nullptr);
+    auto* splitter = window.findChild<QSplitter*>(QStringLiteral("toolWindowHorizontalSplitter"));
+    ASSERT_NE(splitter, nullptr);
+
+    window.toolWindows().setSize(tool_windows::kProject, 100);
+    QCoreApplication::processEvents();
+
+    EXPECT_LE(leftPanel->minimumSizeHint().width(), 120);
+    EXPECT_LE(leftPanel->width(), 120);
+    EXPECT_GE(leftPanel->width(), frost::ui::ToolWindowManager::kMinimumSize);
+    EXPECT_LE(splitter->sizes().value(0), 120);
+}
+
 } // namespace

@@ -72,6 +72,9 @@ SolutionExplorer::SolutionExplorer(QWidget* parent)
     headerLayout->setSpacing(6);
     auto* viewLabel = new QLabel(tr("View:"), headerBar);
     m_hierarchyCombo->setObjectName(QStringLiteral("cppHierarchyCombo"));
+    m_hierarchyCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_hierarchyCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_hierarchyCombo->setMinimumContentsLength(4);
     m_hierarchyCombo->addItem(tr("Filters & Folders"), static_cast<int>(project::CppHierarchyMode::FiltersAndFolders));
     m_hierarchyCombo->addItem(tr("Filters Only"), static_cast<int>(project::CppHierarchyMode::Filters));
     m_hierarchyCombo->addItem(tr("Folder Structure"), static_cast<int>(project::CppHierarchyMode::PhysicalFolders));
@@ -112,6 +115,7 @@ SolutionExplorer::SolutionExplorer(QWidget* parent)
     m_searchField->hide();
 
     m_view->setObjectName(QStringLiteral("solutionTree"));
+    m_view->setMinimumWidth(0);
     m_view->setFrameShape(QFrame::NoFrame);
     m_view->setModel(m_filter);
     m_view->setItemDelegate(new SolutionItemDelegate(m_view));
@@ -131,6 +135,7 @@ SolutionExplorer::SolutionExplorer(QWidget* parent)
 
     // The evaluation banner (SLN-2): hidden unless the owner reports a fallback.
     m_banner->setObjectName(QStringLiteral("solutionEvaluationBanner"));
+    m_banner->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_banner->setWordWrap(true);
     m_banner->setTextFormat(Qt::PlainText);
     m_banner->setContentsMargins(6, 4, 6, 4);
