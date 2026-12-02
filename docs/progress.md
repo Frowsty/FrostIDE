@@ -1,3 +1,8 @@
+## 2026-12-02 — Fix CalVer leading-zero rejection in auto-updater manifest generator (`2026.12.2.0`, build 30)
+
+- Root cause: `src/update/src/manifest.cpp` (`semver()`) enforces the SemVer no-leading-zero rule on every numeric version component, so `2026.12.02.0` / `2026.12.02.1` were rejected by `eligibleRelease()` and installed build 27 (`2026.11.30.0`) reported already up to date.
+- Added `validate_manifest_version()` to `tools/generate_update_manifest.py` matching `manifest.cpp`'s strict SemVer regex so leading-zero versions fail fast at manifest generation time, bumped `version.json` to `2026.12.2.0` (build 30), and replaced the invalid `v2026.12.02.*` GitHub releases with `v2026.12.2.0`.
+
 ## 2026-12-02 — Project side-panel minimum width fix (`2026.12.02.1`, build 29)
 
 - Replaced the tool window side `QStackedWidget` with `ToolWindowStack` (`minimumSizeHint() == {0, 0}`, `QSizePolicy::Ignored`) and set `ToolWindowPanel` minimum size / `minimumSizeHint()` to `ToolWindowManager::kMinimumSize` (`60 px`), added horizontal `QSizePolicy::Ignored` to `toolWindowTitle`, `SolutionExplorer`'s view combo/banner, and `FileSystemView`'s empty label, and lowered **Shrink Size (-60 px)** clamp to `kMinimumSize` (`src/ui/shell/src/tool_window_manager.cpp`, `src/ui/toolwindows/src/solution_explorer.cpp`, `src/ui/workbench/src/file_system_view.cpp`).

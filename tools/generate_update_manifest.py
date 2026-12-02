@@ -137,6 +137,24 @@ def compute_sha256(path: Path) -> str:
     return digest.hexdigest().lower()
 
 
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def validate_manifest_version(version: str, channel: str) -> str:
+    # Note: stable channel requires a non-prerelease version string (no "-beta" suffix).
+    manifest_version = re.sub(r"[-+].*$", "", version) if channel == "stable" else version
+    if len(manifest_version) > 128 or not _SEMVER_RE.match(manifest_version):
+        raise ValueError(
+            f"Version '{manifest_version}' is rejected by FrostIDE's strict SemVer parser "
+            "(no leading zeros in numeric components, e.g. use 2026.12.2.0 instead of 2026.12.02.0)."
+        )
+    return manifest_version
+
+
 def build_manifest_bytes(
     *,
     channel: str,
@@ -149,8 +167,7 @@ def build_manifest_bytes(
     asset_size: int,
     asset_sha256: str,
 ) -> bytes:
-    # Note: stable channel requires a non-prerelease version string (no "-beta" suffix).
-    manifest_version = re.sub(r"[-+].*$", "", version) if channel == "stable" else version
+    manifest_version = validate_manifest_version(version, channel)
     payload = {
         "schema": 1,
         "channel": channel,
